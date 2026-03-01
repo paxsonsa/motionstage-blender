@@ -77,6 +77,7 @@ The add-on automatically checks `vendor/site-packages` as an SDK import path fal
 python -m maturin build \
   --manifest-path /Users/apaxson/work/projects/MotionStage/crates/motionstage-sdk-python/Cargo.toml \
   --release \
+  --features extension-module \
   -i python \
   -o /Users/apaxson/work/projects/MotionStage/target/wheels
 ```
@@ -119,6 +120,7 @@ Optional configuration:
   - `MOTIONSTAGE_BINDINGS_REPO`
   - `MOTIONSTAGE_BINDINGS_REF`
   - `MOTIONSTAGE_BINDINGS_MANIFEST_PATH`
+  - `MOTIONSTAGE_BINDINGS_FEATURES` (default `extension-module`)
 - Secret for private bindings repo:
   - `MOTIONSTAGE_REPO_TOKEN`
 
@@ -167,6 +169,7 @@ From `/Users/apaxson/work/projects/MotionStage`:
 python3 -m maturin build \
   --manifest-path crates/motionstage-sdk-python/Cargo.toml \
   --release \
+  --features extension-module \
   -i python \
   -o target/wheels
 ```

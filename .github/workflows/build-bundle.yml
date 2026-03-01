@@ -19,6 +19,10 @@ on:
         description: "Path to Cargo.toml in bindings repository"
         required: false
         default: "crates/motionstage-sdk-python/Cargo.toml"
+      bindings_features:
+        description: "Cargo feature list for bindings wheel build"
+        required: false
+        default: "extension-module"
 
 jobs:
   bundle:
@@ -33,6 +37,7 @@ jobs:
       BINDINGS_REPO: ${{ github.event.inputs.bindings_repo || vars.MOTIONSTAGE_BINDINGS_REPO || 'paxsonsa/MotionStage' }}
       BINDINGS_REF: ${{ github.event.inputs.bindings_ref || vars.MOTIONSTAGE_BINDINGS_REF || 'main' }}
       BINDINGS_MANIFEST_PATH: ${{ github.event.inputs.bindings_manifest_path || vars.MOTIONSTAGE_BINDINGS_MANIFEST_PATH || 'crates/motionstage-sdk-python/Cargo.toml' }}
+      BINDINGS_FEATURES: ${{ github.event.inputs.bindings_features || vars.MOTIONSTAGE_BINDINGS_FEATURES || 'extension-module' }}
 
     steps:
       - name: Checkout blender repository
@@ -71,10 +76,16 @@ jobs:
       - name: Build MotionStage bindings wheel
         shell: bash
         run: |
+          MATURIN_COMPAT_ARGS=()
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            MATURIN_COMPAT_ARGS+=(--compatibility linux)
+          fi
           python -m maturin build \
             --manifest-path "motionstage/${BINDINGS_MANIFEST_PATH}" \
             --release \
             -i python \
+            --features "${BINDINGS_FEATURES}" \
+            "${MATURIN_COMPAT_ARGS[@]}" \
             -o "${RUNNER_TEMP}/wheels"
 
       - name: Build bundled add-on zip

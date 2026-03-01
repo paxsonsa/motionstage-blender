@@ -18,6 +18,7 @@ jobs:
       BINDINGS_REPO: ${{ vars.MOTIONSTAGE_BINDINGS_REPO || 'paxsonsa/MotionStage' }}
       BINDINGS_REF: ${{ vars.MOTIONSTAGE_BINDINGS_REF || 'main' }}
       BINDINGS_MANIFEST_PATH: ${{ vars.MOTIONSTAGE_BINDINGS_MANIFEST_PATH || 'crates/motionstage-sdk-python/Cargo.toml' }}
+      BINDINGS_FEATURES: ${{ vars.MOTIONSTAGE_BINDINGS_FEATURES || 'extension-module' }}
 
     steps:
       - name: Checkout blender repository
@@ -56,10 +57,16 @@ jobs:
       - name: Build MotionStage bindings wheel
         shell: bash
         run: |
+          MATURIN_COMPAT_ARGS=()
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            MATURIN_COMPAT_ARGS+=(--compatibility linux)
+          fi
           python -m maturin build \
             --manifest-path "motionstage/${BINDINGS_MANIFEST_PATH}" \
             --release \
             -i python \
+            --features "${BINDINGS_FEATURES}" \
+            "${MATURIN_COMPAT_ARGS[@]}" \
             -o "${RUNNER_TEMP}/wheels"
 
       - name: Build bundled add-on zip
