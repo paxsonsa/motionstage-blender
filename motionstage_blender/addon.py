@@ -760,6 +760,13 @@ def _live_update_timer() -> float:
         if settings is not None and (catalog_changed or runtime_changed):
             _sync_state(settings)
             _sync_mappings(settings)
+
+        # Sync mapping target from viewport selection.
+        active_obj = getattr(bpy.context, "active_object", None)
+        if settings is not None and active_obj is not None:
+            if settings.mapping_target_object != active_obj.name:
+                settings.mapping_target_object = active_obj.name
+
         if applied_sample_count > 0 or catalog_changed or runtime_changed:
             _tag_ui_for_redraw()
     except Exception:
@@ -1428,9 +1435,26 @@ class MOTIONSTAGE_OT_apply_loaded_run(Operator):
 class MOTIONSTAGE_UL_mappings(UIList):
     bl_idname = "MOTIONSTAGE_UL_mappings"
 
+    def filter_items(
+        self,
+        context: bpy.types.Context,
+        data: Any,
+        propname: str,
+    ) -> tuple[list[int], list[int]]:
+        items = getattr(data, propname)
+        flt_flags = [self.bitflag_filter_item] * len(items)
+
+        active_obj = context.active_object
+        if active_obj is not None:
+            for idx, item in enumerate(items):
+                if item.target_object_name != active_obj.name:
+                    flt_flags[idx] = 0
+
+        return flt_flags, []
+
     def draw_item(
         self,
-        _context: bpy.types.Context,
+        context: bpy.types.Context,
         layout: bpy.types.UILayout,
         _data: Any,
         item: MotionStageMappingItem,
@@ -1440,9 +1464,13 @@ class MOTIONSTAGE_UL_mappings(UIList):
         _index: int,
         _flt_flag: int,
     ) -> None:
-        source_label = _display_source_output(item.source_output) if item.source_output else "(unassigned)"
-        target_label = item.target_object_name or item.target_object_id
-        layout.label(text=f"{source_label} -> {target_label}.{item.target_attribute}")
+        source_label = _display_source_output(item.source_output) or "(unassigned)"
+        active_obj = context.active_object
+        if active_obj and item.target_object_name == active_obj.name:
+            layout.label(text=f"{source_label} \u2192 .{item.target_attribute}")
+        else:
+            target_label = item.target_object_name or item.target_object_id
+            layout.label(text=f"{source_label} \u2192 {target_label}.{item.target_attribute}")
 
 
 class MOTIONSTAGE_PT_panel(Panel):
@@ -1457,16 +1485,14 @@ class MOTIONSTAGE_PT_panel(Panel):
         return _state_or_none(context) is not None
 
     def draw(self, context: bpy.types.Context) -> None:
-        layout = self.layout
         settings = _state_or_none(context)
         if settings is None:
-            layout.label(text="MotionStage state is unavailable", icon="ERROR")
+            self.layout.label(text="MotionStage state is unavailable", icon="ERROR")
             return
-
         try:
-            _draw_panel_content(layout, context, settings, SERVICE.snapshot())
+            _draw_main_header(self.layout, context, settings, SERVICE.snapshot())
         except Exception as err:
-            layout.label(text=f"Panel error: {err}", icon="ERROR")
+            self.layout.label(text=f"Panel error: {err}", icon="ERROR")
 
 
 class MOTIONSTAGE_PT_scene_panel(Panel):
@@ -1481,49 +1507,62 @@ class MOTIONSTAGE_PT_scene_panel(Panel):
         return _state_or_none(context) is not None
 
     def draw(self, context: bpy.types.Context) -> None:
-        layout = self.layout
         settings = _state_or_none(context)
         if settings is None:
-            layout.label(text="MotionStage state is unavailable", icon="ERROR")
+            self.layout.label(text="MotionStage state is unavailable", icon="ERROR")
             return
         try:
-            _draw_panel_content(layout, context, settings, SERVICE.snapshot())
+            _draw_main_header(self.layout, context, settings, SERVICE.snapshot())
         except Exception as err:
-            layout.label(text=f"Panel error: {err}", icon="ERROR")
+            self.layout.label(text=f"Panel error: {err}", icon="ERROR")
 
 
-def _draw_panel_content(
+def _draw_main_header(
     layout: bpy.types.UILayout,
     context: bpy.types.Context,
     settings: MotionStageAddonState,
     snapshot: ServiceSnapshot,
 ) -> None:
     _log_state_if_changed(settings, "ui_draw")
-    take_name = _current_take_name(settings)
-
-    runtime_box = layout.box()
-    runtime_box.label(text="Runtime")
-    runtime_box.prop(settings, "sdk_path")
-    runtime_box.prop(settings, "server_name")
-    runtime_box.prop(settings, "scene_name")
-
-    runtime_toggle = runtime_box.row(align=True)
-    runtime_toggle.alert = snapshot.is_connected
-    runtime_toggle.operator(
+    row = layout.row(align=True)
+    row.alert = snapshot.is_connected
+    row.operator(
         "motionstage.toggle_runtime",
         text="Stop Runtime" if snapshot.is_connected else "Start Runtime",
         icon="CANCEL" if snapshot.is_connected else "PLAY",
     )
-    runtime_toggle.operator("motionstage.resync_scene", text="", icon="FILE_REFRESH")
+    row.operator("motionstage.resync_scene", text="", icon="FILE_REFRESH")
 
-    status = runtime_box.column(align=True)
-    status.label(text=f"Status: {'Connected' if snapshot.is_connected else 'Disconnected'}")
-    status.label(text=f"Endpoint: {snapshot.endpoint or 'n/a'}")
 
-    modes = layout.box()
-    modes.label(text="Mode")
+def _draw_status(
+    layout: bpy.types.UILayout,
+    _context: bpy.types.Context,
+    _settings: MotionStageAddonState,
+    snapshot: ServiceSnapshot,
+) -> None:
+    col = layout.column(align=True)
+    status_icon = "LINKED" if snapshot.is_connected else "UNLINKED"
+    col.label(text=f"Status: {'Connected' if snapshot.is_connected else 'Disconnected'}", icon=status_icon)
+    col.label(text=f"Endpoint: {snapshot.endpoint or 'n/a'}")
+    col.label(text=f"Mode: {snapshot.mode.value}")
+    col.separator()
+    col.label(text=f"Mappings: {snapshot.mapping_count}")
+    col.label(text=f"Samples: {snapshot.sample_count}")
+    col.label(text=f"Loaded Run: {snapshot.loaded_run_name or 'none'}")
+    col.label(text=f"Clients: {len(SERVICE.client_items())}")
+    col.label(text=f"Attributes: {len(SERVICE.source_output_items())}")
 
-    live_row = modes.row(align=True)
+
+def _draw_mode_and_recording(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings: MotionStageAddonState,
+    snapshot: ServiceSnapshot,
+) -> None:
+    layout.enabled = snapshot.is_connected
+    take_name = _current_take_name(settings)
+
+    live_row = layout.row(align=True)
     live_row.alert = snapshot.mode != RunMode.STOPPED
     live_row.operator(
         "motionstage.toggle_live",
@@ -1531,75 +1570,76 @@ def _draw_panel_content(
         icon="PAUSE" if snapshot.mode != RunMode.STOPPED else "REC",
     )
 
-    modes.prop(settings, "recording_path_mode")
+    layout.prop(settings, "recording_path_mode")
     if settings.recording_path_mode == "CUSTOM":
-        modes.prop(settings, "recording_path")
+        layout.prop(settings, "recording_path")
     else:
-        modes.label(text=f"Auto Path: {_default_recording_path(context, settings)}")
+        layout.label(text=f"Auto Path: {_default_recording_path(context, settings)}")
 
-    record_row = modes.row(align=True)
+    layout.separator()
+    layout.prop(settings, "run_name")
+    take_row = layout.row(align=True)
+    take_row.prop(settings, "take_number")
+    take_row.prop(settings, "auto_increment_take")
+    layout.label(text=f"Take: {take_name}")
+
+    record_row = layout.row(align=True)
     record_row.alert = snapshot.mode == RunMode.RECORDING
     record_row.operator(
         "motionstage.toggle_recording",
-        text="Stop Recording" if snapshot.mode == RunMode.RECORDING else f"Start Recording ({take_name})",
+        text="Stop Recording" if snapshot.mode == RunMode.RECORDING else f"Record ({take_name})",
         icon="SNAP_FACE" if snapshot.mode == RunMode.RECORDING else "REC",
     )
 
-    modes.label(text=f"Current Mode: {snapshot.mode.value}")
+    layout.label(text=f"Current Mode: {snapshot.mode.value}")
 
+
+def _draw_mappings(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings: MotionStageAddonState,
+    _snapshot: ServiceSnapshot,
+) -> None:
     scene = getattr(context, "scene", None)
 
-    baseline = layout.box()
-    baseline.label(text="Baseline")
-    baseline.enabled = snapshot.is_connected
-
-    baseline_actions = baseline.row(align=True)
-    baseline_actions.operator("motionstage.reset_scene_baseline", icon="LOOP_BACK")
-    baseline_actions.operator("motionstage.commit_scene_baseline", icon="CHECKMARK")
-
-    if scene is not None:
-        baseline.prop_search(settings, "mapping_target_object", scene, "objects", text="Object")
-    else:
-        baseline.prop(settings, "mapping_target_object", text="Object")
-    baseline.operator("motionstage.commit_object_baseline", icon="OBJECT_DATA")
-
-    if not snapshot.is_connected:
-        baseline.label(text="Connect runtime to use baseline actions", icon="INFO")
-
-    mappings = layout.box()
-    mappings.label(text="Mappings")
-    mappings.prop(settings, "mapping_source_mode")
-    mappings.operator("motionstage.refresh_sources", icon="FILE_REFRESH")
+    layout.prop(settings, "mapping_source_mode")
+    layout.operator("motionstage.refresh_sources", icon="FILE_REFRESH")
 
     if settings.mapping_source_mode == "ADVERTISED":
-        mappings.prop(settings, "mapping_source_client")
-        mappings.prop(settings, "mapping_source_output_advertised")
+        layout.prop(settings, "mapping_source_client")
+        layout.prop(settings, "mapping_source_output_advertised")
         if not _available_source_output_ids(settings):
-            mappings.label(text="No attributes advertised yet; switch to Manual mode", icon="INFO")
+            layout.label(text="No attributes advertised; switch to Manual", icon="INFO")
     else:
-        mappings.prop(settings, "mapping_source_output_manual")
+        layout.prop(settings, "mapping_source_output_manual")
 
     if scene is not None:
-        mappings.prop_search(settings, "mapping_target_object", scene, "objects", text="Target Object")
+        layout.prop_search(settings, "mapping_target_object", scene, "objects", text="Target Object")
     else:
-        mappings.prop(settings, "mapping_target_object")
-    mappings.prop(settings, "mapping_target_attribute_mode")
+        layout.prop(settings, "mapping_target_object")
+    layout.prop(settings, "mapping_target_attribute_mode")
     if settings.mapping_target_attribute_mode == "SELECT":
-        mappings.prop(settings, "mapping_target_attribute_enum")
+        layout.prop(settings, "mapping_target_attribute_enum")
     else:
-        mappings.prop(settings, "mapping_target_attribute_manual")
-    mappings.prop(settings, "mapping_component_mask")
+        layout.prop(settings, "mapping_target_attribute_manual")
+    layout.prop(settings, "mapping_component_mask")
 
-    action_row = mappings.row(align=True)
+    action_row = layout.row(align=True)
     action_row.operator("motionstage.mapping_add", icon="ADD")
     action_row.operator("motionstage.mapping_add_all_scene_objects", icon="DUPLICATE")
     action_row.operator("motionstage.mapping_remove", icon="REMOVE")
 
-    source_action_row = mappings.row(align=True)
+    source_action_row = layout.row(align=True)
     source_action_row.operator("motionstage.mapping_assign_source", icon="LINKED")
     source_action_row.operator("motionstage.mapping_clear_source", icon="UNLINKED")
 
-    mappings.template_list(
+    active_obj = context.active_object
+    if active_obj is not None:
+        layout.label(text=f"Showing: {active_obj.name}", icon="RESTRICT_SELECT_OFF")
+    else:
+        layout.label(text="Showing: All Mappings", icon="OBJECT_DATA")
+
+    layout.template_list(
         "MOTIONSTAGE_UL_mappings",
         "",
         settings,
@@ -1609,33 +1649,180 @@ def _draw_panel_content(
         rows=3,
     )
 
-    runs = layout.box()
-    runs.label(text="Runs")
-    runs.prop(settings, "run_name")
 
-    take_row = runs.row(align=True)
-    take_row.prop(settings, "take_number")
-    take_row.prop(settings, "auto_increment_take")
-    runs.label(text=f"Current Take Name: {take_name}")
+def _draw_baseline(
+    layout: bpy.types.UILayout,
+    context: bpy.types.Context,
+    settings: MotionStageAddonState,
+    snapshot: ServiceSnapshot,
+) -> None:
+    layout.enabled = snapshot.is_connected
+    scene = getattr(context, "scene", None)
 
-    run_actions = runs.row(align=True)
+    baseline_actions = layout.row(align=True)
+    baseline_actions.operator("motionstage.reset_scene_baseline", icon="LOOP_BACK")
+    baseline_actions.operator("motionstage.commit_scene_baseline", icon="CHECKMARK")
+
+    if scene is not None:
+        layout.prop_search(settings, "mapping_target_object", scene, "objects", text="Baseline Object")
+    else:
+        layout.prop(settings, "mapping_target_object", text="Baseline Object")
+    layout.operator("motionstage.commit_object_baseline", icon="OBJECT_DATA")
+
+    if not snapshot.is_connected:
+        layout.label(text="Connect runtime to use baseline actions", icon="INFO")
+
+
+def _draw_runs(
+    layout: bpy.types.UILayout,
+    _context: bpy.types.Context,
+    settings: MotionStageAddonState,
+    _snapshot: ServiceSnapshot,
+) -> None:
+    run_actions = layout.row(align=True)
     run_actions.operator("motionstage.save_run", icon="FILE_TICK")
     run_actions.operator("motionstage.load_run", icon="FILE_FOLDER")
 
-    runs.prop(settings, "apply_on_load")
+    layout.prop(settings, "apply_on_load")
 
-    playback = runs.column(align=True)
+    playback = layout.column(align=True)
     playback.prop(settings, "playback_fps")
     playback.prop(settings, "playback_start_frame")
 
-    runs.operator("motionstage.apply_loaded_run", icon="ANIM")
-    runs.operator("motionstage.clear_samples", icon="TRASH")
+    layout.operator("motionstage.apply_loaded_run", icon="ANIM")
+    layout.operator("motionstage.clear_samples", icon="TRASH")
 
-    runs.label(text=f"Mappings: {snapshot.mapping_count}")
-    runs.label(text=f"Samples: {snapshot.sample_count}")
-    runs.label(text=f"Loaded Run: {snapshot.loaded_run_name or 'none'}")
-    runs.label(text=f"Advertised Clients: {len(SERVICE.client_items())}")
-    runs.label(text=f"Advertised Attributes: {len(SERVICE.source_output_items())}")
+
+def _draw_settings(
+    layout: bpy.types.UILayout,
+    _context: bpy.types.Context,
+    settings: MotionStageAddonState,
+    _snapshot: ServiceSnapshot,
+) -> None:
+    layout.prop(settings, "sdk_path")
+    layout.prop(settings, "server_name")
+    layout.prop(settings, "scene_name")
+
+
+# ---------------------------------------------------------------------------
+# Sub-panel factory
+# ---------------------------------------------------------------------------
+
+def _make_subpanel(
+    idname: str,
+    label: str,
+    parent_id: str,
+    space_type: str,
+    region_type: str,
+    draw_fn,
+    *,
+    default_closed: bool = False,
+    bl_context: str = "",
+    bl_category: str = "",
+):
+    options = {"DEFAULT_CLOSED"} if default_closed else set()
+
+    attrs: dict[str, Any] = {
+        "bl_label": label,
+        "bl_idname": idname,
+        "bl_space_type": space_type,
+        "bl_region_type": region_type,
+        "bl_parent_id": parent_id,
+        "bl_options": options,
+    }
+    if bl_context:
+        attrs["bl_context"] = bl_context
+    if bl_category:
+        attrs["bl_category"] = bl_category
+
+    def poll(cls, context):
+        return _state_or_none(context) is not None
+
+    def draw(self, context):
+        settings = _state_or_none(context)
+        if settings is None:
+            self.layout.label(text="MotionStage state is unavailable", icon="ERROR")
+            return
+        try:
+            draw_fn(self.layout, context, settings, SERVICE.snapshot())
+        except Exception as err:
+            self.layout.label(text=f"Panel error: {err}", icon="ERROR")
+
+    attrs["poll"] = classmethod(poll)
+    attrs["draw"] = draw
+
+    return type(idname, (Panel,), attrs)
+
+
+# ---------------------------------------------------------------------------
+# Sub-panel definitions (VIEW_3D)
+# ---------------------------------------------------------------------------
+
+MOTIONSTAGE_PT_status = _make_subpanel(
+    "MOTIONSTAGE_PT_status", "Status",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_status,
+    bl_category="MotionStage",
+)
+MOTIONSTAGE_PT_mode = _make_subpanel(
+    "MOTIONSTAGE_PT_mode", "Mode & Recording",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_mode_and_recording,
+    bl_category="MotionStage",
+)
+MOTIONSTAGE_PT_mappings = _make_subpanel(
+    "MOTIONSTAGE_PT_mappings", "Mappings",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_mappings,
+    bl_category="MotionStage",
+)
+MOTIONSTAGE_PT_baseline = _make_subpanel(
+    "MOTIONSTAGE_PT_baseline", "Baseline",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_baseline,
+    default_closed=True, bl_category="MotionStage",
+)
+MOTIONSTAGE_PT_runs = _make_subpanel(
+    "MOTIONSTAGE_PT_runs", "Runs",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_runs,
+    default_closed=True, bl_category="MotionStage",
+)
+MOTIONSTAGE_PT_settings = _make_subpanel(
+    "MOTIONSTAGE_PT_settings", "Settings",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_settings,
+    default_closed=True, bl_category="MotionStage",
+)
+
+# ---------------------------------------------------------------------------
+# Sub-panel definitions (Properties > Scene)
+# ---------------------------------------------------------------------------
+
+MOTIONSTAGE_PT_status_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_status_scene", "Status",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_status,
+    bl_context="scene",
+)
+MOTIONSTAGE_PT_mode_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_mode_scene", "Mode & Recording",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_mode_and_recording,
+    bl_context="scene",
+)
+MOTIONSTAGE_PT_mappings_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_mappings_scene", "Mappings",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_mappings,
+    bl_context="scene",
+)
+MOTIONSTAGE_PT_baseline_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_baseline_scene", "Baseline",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_baseline,
+    default_closed=True, bl_context="scene",
+)
+MOTIONSTAGE_PT_runs_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_runs_scene", "Runs",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_runs,
+    default_closed=True, bl_context="scene",
+)
+MOTIONSTAGE_PT_settings_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_settings_scene", "Settings",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_settings,
+    default_closed=True, bl_context="scene",
+)
 
 
 _CLASSES = [
@@ -1665,8 +1852,23 @@ _CLASSES = [
     MOTIONSTAGE_OT_load_run,
     MOTIONSTAGE_OT_apply_loaded_run,
     MOTIONSTAGE_UL_mappings,
+    # Parents must be registered before children.
     MOTIONSTAGE_PT_panel,
     MOTIONSTAGE_PT_scene_panel,
+    # VIEW_3D sub-panels (ordered by display position).
+    MOTIONSTAGE_PT_status,
+    MOTIONSTAGE_PT_mode,
+    MOTIONSTAGE_PT_mappings,
+    MOTIONSTAGE_PT_baseline,
+    MOTIONSTAGE_PT_runs,
+    MOTIONSTAGE_PT_settings,
+    # Properties > Scene sub-panels.
+    MOTIONSTAGE_PT_status_scene,
+    MOTIONSTAGE_PT_mode_scene,
+    MOTIONSTAGE_PT_mappings_scene,
+    MOTIONSTAGE_PT_baseline_scene,
+    MOTIONSTAGE_PT_runs_scene,
+    MOTIONSTAGE_PT_settings_scene,
 ]
 
 
