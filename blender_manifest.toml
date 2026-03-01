@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "motionstage_blender"
+version = "0.1.0"
+name = "MotionStage Blender Integration"
+tagline = "Motion capture panel for live and recording workflows"
+maintainer = "apaxson"
+type = "add-on"
+
+tags = ["Animation", "Import-Export"]
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:MIT",
+]
+
+[permissions]
+files = "Save and load run files and recordings on disk"
+network = "Connect to local MotionStage runtime sockets"
