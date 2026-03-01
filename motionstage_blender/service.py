@@ -649,6 +649,7 @@ class MotionStageService:
             env_value = os.environ.get(env_name, "").strip()
             if env_value:
                 candidates.append(str(Path(env_value).expanduser()))
+        candidates.extend(self._bundled_sdk_path_candidates())
 
         deduped: list[str] = []
         seen: set[str] = set()
@@ -657,6 +658,16 @@ class MotionStageService:
                 seen.add(candidate)
                 deduped.append(candidate)
         return deduped
+
+    def _bundled_sdk_path_candidates(self) -> list[str]:
+        addon_root = self._addon_root()
+        bundled_site_packages = addon_root / "vendor" / "site-packages"
+        if bundled_site_packages.exists():
+            return [str(bundled_site_packages)]
+        return []
+
+    def _addon_root(self) -> Path:
+        return Path(__file__).resolve().parent.parent
 
     def _sdk_importable(self) -> bool:
         return importlib.util.find_spec("motionstage_sdk") is not None

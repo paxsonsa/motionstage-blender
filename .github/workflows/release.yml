@@ -1,0 +1,110 @@
+name: Release Blender Bundle
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+jobs:
+  build:
+    name: build-${{ matrix.os }}-py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11"]
+    env:
+      BINDINGS_REPO: ${{ vars.MOTIONSTAGE_BINDINGS_REPO || 'paxsonsa/MotionStage' }}
+      BINDINGS_REF: ${{ vars.MOTIONSTAGE_BINDINGS_REF || 'main' }}
+      BINDINGS_MANIFEST_PATH: ${{ vars.MOTIONSTAGE_BINDINGS_MANIFEST_PATH || 'crates/motionstage-sdk-python/Cargo.toml' }}
+
+    steps:
+      - name: Checkout blender repository
+        uses: actions/checkout@v5
+
+      - name: Checkout bindings repository
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BINDINGS_REPO }}
+          ref: ${{ env.BINDINGS_REF }}
+          token: ${{ secrets.MOTIONSTAGE_REPO_TOKEN || github.token }}
+          path: motionstage
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .[dev] maturin
+
+      - name: Validate versions against tag
+        shell: bash
+        run: python scripts/version.py --check-tag "${GITHUB_REF_NAME}"
+
+      - name: Run tests
+        shell: bash
+        run: pytest -q
+
+      - name: Build MotionStage bindings wheel
+        shell: bash
+        run: |
+          python -m maturin build \
+            --manifest-path "motionstage/${BINDINGS_MANIFEST_PATH}" \
+            --release \
+            -i python \
+            -o "${RUNNER_TEMP}/wheels"
+
+      - name: Build bundled add-on zip
+        id: bundle
+        shell: bash
+        run: |
+          bundle_path="$(python scripts/build_bundle.py --bindings-wheel-dir "${RUNNER_TEMP}/wheels" --output-dir dist --python-tag cp311)"
+          echo "bundle_path=${bundle_path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: motionstage-blender-bundle-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ steps.bundle.outputs.bundle_path }}
+
+  release:
+    name: publish-release
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download bundle artifacts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: motionstage-blender-bundle-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release-artifacts/*.zip)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No release assets found."
+            exit 1
+          fi
+
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" --verify-tag --generate-notes --title "${GITHUB_REF_NAME}"
+          fi

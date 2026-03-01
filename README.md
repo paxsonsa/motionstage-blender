@@ -52,10 +52,9 @@ This repository is initialized as a standalone git project.
 
 - Blender 4.x
 - Python 3.10+
-- MotionStage SDK available to Blender by one of:
-  - Installed into Blender Python (recommended)
-  - `MOTIONSTAGE_SDK_PATH=/path/to/cinemotion/python`
-  - Panel field: **MotionStage SDK Path**
+- MotionStage SDK access for runtime usage:
+  - Use a bundled extension zip built with `scripts/build_bundle.py` (includes `motionstage_sdk`)
+  - OR install/set a local SDK path via `MOTIONSTAGE_SDK_PATH` / panel field for dev workflows
 
 ## Local Dev
 
@@ -64,83 +63,135 @@ python -m pip install -e .[dev]
 python -m pytest -q
 ```
 
-## Build + Install As Extension (Recommended)
+## Build Bundled Extension Zip (SDK Included)
 
-1. Build the extension package:
+This repository includes a build script that combines:
+- Blender add-on payload (`__init__.py`, `blender_manifest.toml`, `motionstage_blender/`)
+- MotionStage Python bindings wheel contents under `vendor/site-packages/`
+
+The add-on automatically checks `vendor/site-packages` as an SDK import path fallback.
+
+1. Build bindings wheel in the MotionStage main repository (`MotionStage`):
 
 ```bash
-mkdir -p dist
-/Applications/Blender.app/Contents/MacOS/Blender \
-  --command extension build \
-  --source-dir /Users/apaxson/work/projects/motionstage-blender \
-  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist
+python -m maturin build \
+  --manifest-path /Users/apaxson/work/projects/MotionStage/crates/motionstage-sdk-python/Cargo.toml \
+  --release \
+  -i python \
+  -o /Users/apaxson/work/projects/MotionStage/target/wheels
 ```
 
-2. Install and enable from CLI (or install from Blender Extensions UI):
+2. Build bundled add-on zip in this repository:
+
+```bash
+python scripts/build_bundle.py \
+  --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
+  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
+  --python-tag cp311
+```
+
+3. Install the generated zip from Blender Extensions UI (or via CLI):
 
 ```bash
 /Applications/Blender.app/Contents/MacOS/Blender \
   --command extension install-file \
   -r user_default \
-  -e /Users/apaxson/work/projects/motionstage-blender/dist/motionstage_blender-0.1.0.zip
+  -e /Users/apaxson/work/projects/motionstage-blender/dist/<generated-bundle-zip>.zip
 ```
 
-3. Open either panel location listed above.
-4. If `motionstage_sdk` is not already importable, set either:
-   - env var `MOTIONSTAGE_SDK_PATH=/Users/apaxson/work/projects/cinemotion/python`, or
-   - panel field **MotionStage SDK Path**
-5. Click **Start Runtime**.
-6. Optional console logging verbosity:
+4. Open either panel location listed above and click **Start Runtime**.
+5. Optional console logging verbosity:
    - `MOTIONSTAGE_BLENDER_LOG_LEVEL=DEBUG` (default `INFO`)
 
-## Debug/Test Workflow (Cinemotion + Blender Add-on)
+## CI Bundle Builds (Linux/macOS/Windows, Python 3.11)
+
+GitHub Actions workflow: `.github/workflows/build-bundle.yml`
+
+- Matrix: `ubuntu-latest`, `macos-latest`, `windows-latest`
+- Python: `3.11`
+- Builds MotionStage bindings wheel from main repo (`paxsonsa/MotionStage` by default)
+- Runs `pytest`
+- Builds bundled add-on zip via `scripts/build_bundle.py`
+- Uploads one bundle artifact per OS
+
+Optional configuration:
+- Repository variables:
+  - `MOTIONSTAGE_BINDINGS_REPO`
+  - `MOTIONSTAGE_BINDINGS_REF`
+  - `MOTIONSTAGE_BINDINGS_MANIFEST_PATH`
+- Secret for private bindings repo:
+  - `MOTIONSTAGE_REPO_TOKEN`
+
+## Versioning + Tagged Releases
+
+Version is intentionally kept in three places and must stay aligned:
+- `blender_manifest.toml`
+- `pyproject.toml`
+- `motionstage_blender/__init__.py` (`bl_info["version"]`)
+
+Helpers:
+
+```bash
+# validate all version sources are aligned
+python scripts/version.py
+
+# bump all version sources together
+python scripts/version.py --set 0.2.0
+```
+
+Release flow:
+1. Bump version with `python scripts/version.py --set X.Y.Z`.
+2. Run tests and commit changes.
+3. Create tag `vX.Y.Z` on that commit.
+4. Push commit and tag.
+5. Tag push triggers `.github/workflows/release.yml`, which:
+   - validates tag/version match,
+   - builds bundled artifacts on Linux/macOS/Windows (Python 3.11),
+   - publishes/updates the GitHub Release and uploads all bundle zips.
+
+## Debug/Test Workflow (MotionStage + Blender Add-on)
 
 Use this loop when iterating on the runtime, SDK bridge, or add-on behavior.
 
 Repos:
-- Core/runtime/CLI/Python SDK: `/Users/apaxson/work/projects/cinemotion`
+- Core/runtime/CLI/Python SDK: `/Users/apaxson/work/projects/MotionStage`
 - Blender add-on: `/Users/apaxson/work/projects/motionstage-blender`
 - Optional convenience symlink:
-  - `ln -s /Users/apaxson/work/projects/motionstage-blender /Users/apaxson/work/projects/cinemotion/motionstage-blender`
+  - `ln -s /Users/apaxson/work/projects/motionstage-blender /Users/apaxson/work/projects/MotionStage/motionstage-blender`
 
 ### 1) Rebuild Python SDK (Rust extension)
 
-From `/Users/apaxson/work/projects/cinemotion`:
+From `/Users/apaxson/work/projects/MotionStage`:
 
 ```bash
 python3 -m maturin build \
   --manifest-path crates/motionstage-sdk-python/Cargo.toml \
-  --features extension-module \
+  --release \
+  -i python \
   -o target/wheels
-
-python3 -m pip install --upgrade --force-reinstall \
-  --target target/blender_pydeps \
-  target/wheels/motionstage_sdk_python-0.1.0-cp310-abi3-macosx_11_0_arm64.whl
 ```
 
-Why: installs SDK deps into a local target directory (`target/blender_pydeps`) instead of Blender's bundled site-packages.
+Why: `scripts/build_bundle.py` consumes the built wheel and embeds it into the bundled extension zip.
 
-### 2) Build + install Blender extension zip
+### 2) Build bundled Blender extension zip
 
 From `/Users/apaxson/work/projects/motionstage-blender`:
 
 ```bash
-/Applications/Blender.app/Contents/MacOS/Blender \
-  --command extension build \
-  --source-dir /Users/apaxson/work/projects/motionstage-blender \
-  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist
+python scripts/build_bundle.py \
+  --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
+  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
+  --python-tag cp311
 
 /Applications/Blender.app/Contents/MacOS/Blender \
   --command extension install-file \
   -r user_default \
-  -e /Users/apaxson/work/projects/motionstage-blender/dist/motionstage_blender-0.1.0.zip
+  -e /Users/apaxson/work/projects/motionstage-blender/dist/<generated-bundle-zip>.zip
 ```
 
-### 3) Launch Blender with local SDK paths
+### 3) Launch Blender
 
 ```bash
-PYTHONPATH=/Users/apaxson/work/projects/cinemotion/target/blender_pydeps:/Users/apaxson/work/projects/cinemotion/python \
-MOTIONSTAGE_SDK_PATH=/Users/apaxson/work/projects/cinemotion/python \
 MOTIONSTAGE_BLENDER_LOG_LEVEL=DEBUG \
 /Applications/Blender.app/Contents/MacOS/Blender --python-use-system-env
 ```
@@ -150,7 +201,7 @@ MOTIONSTAGE_BLENDER_LOG_LEVEL=DEBUG \
 In Blender panel:
 - Click **Start Runtime** and copy endpoint (for example `127.0.0.1:<port>`).
 
-From `cinemotion` repo:
+From `MotionStage` repo:
 
 ```bash
 cargo run -p motionstage-cli -- simulate --connect 127.0.0.1:<port> --output-attribute demo.position
@@ -161,8 +212,8 @@ In simulator:
 
 ### 5) Iteration loop (after code changes)
 
-1. Rebuild SDK wheel and reinstall into `target/blender_pydeps`.
-2. Rebuild/reinstall add-on extension zip.
+1. Rebuild SDK wheel.
+2. Rebuild/reinstall bundled add-on extension zip.
 3. Restart Blender (required to avoid stale add-on/runtime state).
 4. Retest simulator connection and streaming.
 

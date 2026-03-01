@@ -414,6 +414,17 @@ def test_attribute_batch_does_not_discover_source_outputs():
     assert service.source_output_items() == []
 
 
+def test_sdk_path_candidates_include_bundled_vendor_site_packages(tmp_path: Path, monkeypatch):
+    service = MotionStageService(server_factory=lambda **kwargs: FakeServer(**kwargs))
+    bundled_site_packages = tmp_path / "vendor" / "site-packages"
+    bundled_site_packages.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(service, "_addon_root", lambda: tmp_path)
+    candidates = service._sdk_path_candidates(None)
+
+    assert str(bundled_site_packages) in candidates
+
+
 def test_unassigned_mapping_can_be_bound_and_unbound_later(tmp_path: Path):
     service = _service(tmp_path)
 

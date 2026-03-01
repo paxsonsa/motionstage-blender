@@ -1,0 +1,91 @@
+name: Build Blender Bundle
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bindings_repo:
+        description: "GitHub repository for MotionStage bindings source (owner/repo)"
+        required: false
+        default: "paxsonsa/MotionStage"
+      bindings_ref:
+        description: "Git ref (branch/tag/SHA) for MotionStage bindings source"
+        required: false
+        default: "main"
+      bindings_manifest_path:
+        description: "Path to Cargo.toml in bindings repository"
+        required: false
+        default: "crates/motionstage-sdk-python/Cargo.toml"
+
+jobs:
+  bundle:
+    name: ${{ matrix.os }} / py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11"]
+    env:
+      BINDINGS_REPO: ${{ github.event.inputs.bindings_repo || vars.MOTIONSTAGE_BINDINGS_REPO || 'paxsonsa/MotionStage' }}
+      BINDINGS_REF: ${{ github.event.inputs.bindings_ref || vars.MOTIONSTAGE_BINDINGS_REF || 'main' }}
+      BINDINGS_MANIFEST_PATH: ${{ github.event.inputs.bindings_manifest_path || vars.MOTIONSTAGE_BINDINGS_MANIFEST_PATH || 'crates/motionstage-sdk-python/Cargo.toml' }}
+
+    steps:
+      - name: Checkout blender repository
+        uses: actions/checkout@v5
+
+      - name: Checkout bindings repository
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.BINDINGS_REPO }}
+          ref: ${{ env.BINDINGS_REF }}
+          token: ${{ secrets.MOTIONSTAGE_REPO_TOKEN || github.token }}
+          path: motionstage
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .[dev] maturin
+
+      - name: Validate version consistency
+        shell: bash
+        run: python scripts/version.py
+
+      - name: Run tests
+        shell: bash
+        run: pytest -q
+
+      - name: Build MotionStage bindings wheel
+        shell: bash
+        run: |
+          python -m maturin build \
+            --manifest-path "motionstage/${BINDINGS_MANIFEST_PATH}" \
+            --release \
+            -i python \
+            -o "${RUNNER_TEMP}/wheels"
+
+      - name: Build bundled add-on zip
+        id: bundle
+        shell: bash
+        run: |
+          bundle_path="$(python scripts/build_bundle.py --bindings-wheel-dir "${RUNNER_TEMP}/wheels" --output-dir dist --python-tag cp311)"
+          echo "bundle_path=${bundle_path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: motionstage-blender-bundle-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ steps.bundle.outputs.bundle_path }}
