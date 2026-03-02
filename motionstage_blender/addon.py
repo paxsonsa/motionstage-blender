@@ -273,6 +273,17 @@ class MotionStageAddonState(PropertyGroup):
     mappings: CollectionProperty(type=MotionStageMappingItem)
     active_mapping_index: IntProperty(default=-1)
 
+    # Video streaming
+    video_resolution: EnumProperty(
+        name="Resolution",
+        items=[
+            ("720p", "720p (1280x720)", "1280x720"),
+            ("1080p", "1080p (1920x1080)", "1920x1080"),
+        ],
+        default="720p",
+    )
+    video_fps: IntProperty(name="FPS", default=24, min=1, max=60)
+
 
 def _state(context: bpy.types.Context) -> MotionStageAddonState:
     return context.scene.motionstage_state
@@ -1432,6 +1443,81 @@ class MOTIONSTAGE_OT_apply_loaded_run(Operator):
         return {"FINISHED"}
 
 
+class MOTIONSTAGE_OT_toggle_video_streaming(Operator):
+    bl_idname = "motionstage.toggle_video_streaming"
+    bl_label = "Toggle Video Streaming"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = _state(context)
+        if SERVICE.video_streaming:
+            _stop_video_streaming()
+            self.report({"INFO"}, "Video streaming stopped")
+        else:
+            res = settings.video_resolution
+            if res == "1080p":
+                width, height = 1920, 1080
+            else:
+                width, height = 1280, 720
+            fps = settings.video_fps
+            try:
+                SERVICE.start_video_streaming(width, height, fps)
+                _start_video_draw_handler(context)
+                self.report({"INFO"}, f"Video streaming: {width}x{height} @ {fps}fps")
+            except Exception as err:
+                self.report({"ERROR"}, f"Failed to start video streaming: {err}")
+                return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+# --- Video capture draw handler ---
+
+_video_draw_handle = None
+_video_frame_interval_ns: int = 0
+_video_last_frame_ns: int = 0
+
+
+def _video_draw_callback() -> None:
+    """Draw handler that captures and pushes video frames at the configured fps."""
+    global _video_last_frame_ns
+
+    if not SERVICE.video_streaming:
+        return
+
+    now = __import__("time").time_ns()
+    if _video_frame_interval_ns > 0 and (now - _video_last_frame_ns) < _video_frame_interval_ns:
+        return
+    _video_last_frame_ns = now
+
+    context = bpy.context
+    SERVICE.push_captured_frame(context)
+
+
+def _start_video_draw_handler(context: bpy.types.Context) -> None:
+    global _video_draw_handle, _video_frame_interval_ns, _video_last_frame_ns
+
+    if _video_draw_handle is not None:
+        return
+
+    fps = SERVICE._video_fps or 24
+    _video_frame_interval_ns = int(1_000_000_000 / fps)
+    _video_last_frame_ns = 0
+
+    _video_draw_handle = bpy.types.SpaceView3D.draw_handler_add(
+        _video_draw_callback, (), "WINDOW", "POST_PIXEL"
+    )
+    LOGGER.info("Video draw handler registered")
+
+
+def _stop_video_streaming() -> None:
+    global _video_draw_handle
+
+    SERVICE.stop_video_streaming()
+    if _video_draw_handle is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_video_draw_handle, "WINDOW")
+        _video_draw_handle = None
+        LOGGER.info("Video draw handler removed")
+
+
 class MOTIONSTAGE_UL_mappings(UIList):
     bl_idname = "MOTIONSTAGE_UL_mappings"
 
@@ -1704,6 +1790,31 @@ def _draw_settings(
     layout.prop(settings, "scene_name")
 
 
+def _draw_video(
+    layout: bpy.types.UILayout,
+    _context: bpy.types.Context,
+    settings: MotionStageAddonState,
+    snapshot: ServiceSnapshot,
+) -> None:
+    layout.enabled = snapshot.is_connected
+
+    row = layout.row(align=True)
+    row.alert = snapshot.video_streaming
+    row.operator(
+        "motionstage.toggle_video_streaming",
+        text="Stop Stream" if snapshot.video_streaming else "Start Stream",
+        icon="CANCEL" if snapshot.video_streaming else "CAMERA_DATA",
+    )
+
+    col = layout.column(align=True)
+    col.enabled = not snapshot.video_streaming
+    col.prop(settings, "video_resolution")
+    col.prop(settings, "video_fps")
+
+    if snapshot.video_streaming:
+        layout.label(text=f"Viewers: {snapshot.video_peer_count}", icon="LINKED")
+
+
 # ---------------------------------------------------------------------------
 # Sub-panel factory
 # ---------------------------------------------------------------------------
@@ -1788,6 +1899,11 @@ MOTIONSTAGE_PT_settings = _make_subpanel(
     "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_settings,
     default_closed=True, bl_category="MotionStage",
 )
+MOTIONSTAGE_PT_video = _make_subpanel(
+    "MOTIONSTAGE_PT_video", "Video Streaming",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_video,
+    default_closed=True, bl_category="MotionStage",
+)
 
 # ---------------------------------------------------------------------------
 # Sub-panel definitions (Properties > Scene)
@@ -1823,6 +1939,11 @@ MOTIONSTAGE_PT_settings_scene = _make_subpanel(
     "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_settings,
     default_closed=True, bl_context="scene",
 )
+MOTIONSTAGE_PT_video_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_video_scene", "Video Streaming",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_video,
+    default_closed=True, bl_context="scene",
+)
 
 
 _CLASSES = [
@@ -1851,6 +1972,7 @@ _CLASSES = [
     MOTIONSTAGE_OT_save_run,
     MOTIONSTAGE_OT_load_run,
     MOTIONSTAGE_OT_apply_loaded_run,
+    MOTIONSTAGE_OT_toggle_video_streaming,
     MOTIONSTAGE_UL_mappings,
     # Parents must be registered before children.
     MOTIONSTAGE_PT_panel,
@@ -1862,6 +1984,7 @@ _CLASSES = [
     MOTIONSTAGE_PT_baseline,
     MOTIONSTAGE_PT_runs,
     MOTIONSTAGE_PT_settings,
+    MOTIONSTAGE_PT_video,
     # Properties > Scene sub-panels.
     MOTIONSTAGE_PT_status_scene,
     MOTIONSTAGE_PT_mode_scene,
@@ -1869,6 +1992,7 @@ _CLASSES = [
     MOTIONSTAGE_PT_baseline_scene,
     MOTIONSTAGE_PT_runs_scene,
     MOTIONSTAGE_PT_settings_scene,
+    MOTIONSTAGE_PT_video_scene,
 ]
 
 
@@ -1885,6 +2009,8 @@ def register() -> None:
 
 
 def unregister() -> None:
+    _stop_video_streaming()
+
     if bpy.app.timers.is_registered(_live_update_timer):
         bpy.app.timers.unregister(_live_update_timer)
 

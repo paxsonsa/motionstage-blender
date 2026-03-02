@@ -35,6 +35,8 @@ class ServiceSnapshot:
     mapping_count: int
     sample_count: int
     loaded_run_name: str | None
+    video_streaming: bool = False
+    video_peer_count: int = 0
 
 
 class MotionStageService:
@@ -70,6 +72,13 @@ class MotionStageService:
         self._source_catalog_dirty: bool = True
         self._last_metrics: tuple[int, int, int, int, int, int, int] | None = None
         self._seen_attribute_batches: bool = False
+
+        # Video streaming state
+        self._video_capture: Any | None = None
+        self._video_streaming: bool = False
+        self._video_width: int = 1280
+        self._video_height: int = 720
+        self._video_fps: int = 24
 
     def attach_delegate(self, delegate: Any) -> None:
         self.delegate = delegate
@@ -526,7 +535,18 @@ class MotionStageService:
         except Exception:
             raw_metrics = None
             LOGGER.exception("Failed to read server metrics")
-        if isinstance(raw_metrics, tuple) and len(raw_metrics) == 7:
+        if hasattr(raw_metrics, 'accepted_sessions'):
+            # ServerMetrics dataclass from modern SDK
+            metrics = (
+                int(raw_metrics.accepted_sessions),
+                int(raw_metrics.rejected_sessions),
+                int(raw_metrics.motion_datagrams),
+                int(raw_metrics.motion_updates),
+                int(raw_metrics.signaling_messages),
+                int(raw_metrics.scheduler_ticks),
+                int(raw_metrics.publish_ticks),
+            )
+        elif isinstance(raw_metrics, tuple) and len(raw_metrics) == 7:
             metrics = tuple(int(value) for value in raw_metrics)
             previous_metrics = self._last_metrics
             self._last_metrics = metrics
@@ -615,6 +635,83 @@ class MotionStageService:
             return []
         return build_keyframe_plan(self.loaded_run.samples, fps=fps, start_frame=start_frame)
 
+    # --- Video streaming ---
+
+    def start_video_streaming(self, width: int, height: int, fps: int) -> None:
+        """Initialize the encoder and viewport capture for video streaming."""
+        self._require_server()
+        from .capture import ViewportCapture
+        from motionstage_sdk import (
+            ColorPrimaries,
+            DynamicRange,
+            TransferFunction,
+            VideoStreamDescriptor,
+        )
+
+        self._video_width = width
+        self._video_height = height
+        self._video_fps = fps
+
+        self.server.set_master_video_descriptor(
+            VideoStreamDescriptor(
+                width=width,
+                height=height,
+                fps=fps,
+                dynamic_range=DynamicRange.SDR,
+                color_primaries=ColorPrimaries.BT709,
+                transfer=TransferFunction.SRGB,
+                bit_depth=8,
+            )
+        )
+
+        self._video_capture = ViewportCapture(width, height)
+        self._video_streaming = True
+        LOGGER.info("Video streaming started: %dx%d @ %dfps", width, height, fps)
+
+    def stop_video_streaming(self) -> None:
+        """Tear down viewport capture."""
+        self._video_streaming = False
+        if self._video_capture is not None:
+            self._video_capture.free()
+            self._video_capture = None
+        LOGGER.info("Video streaming stopped")
+
+    @property
+    def video_streaming(self) -> bool:
+        return self._video_streaming
+
+    @property
+    def video_capture(self) -> Any | None:
+        return self._video_capture
+
+    def push_captured_frame(self, context: Any) -> None:
+        """Capture and push a single video frame.
+
+        Must be called from a draw handler (GPU context required).
+        """
+        if not self._video_streaming or self._video_capture is None:
+            return
+        if self.server is None:
+            return
+
+        frame_data = self._video_capture.capture_frame(context)
+        if frame_data is None:
+            return
+
+        try:
+            timestamp_ns = time.time_ns()
+            self.server.push_video_frame(frame_data, timestamp_ns)
+        except Exception:
+            LOGGER.debug("Failed to push video frame", exc_info=True)
+
+    def video_peer_count(self) -> int:
+        if self.server is None:
+            return 0
+        try:
+            return self.server.video_peer_count()
+        except Exception:
+            return 0
+
     def snapshot(self) -> ServiceSnapshot:
         return ServiceSnapshot(
             is_connected=self.server is not None,
@@ -623,6 +720,8 @@ class MotionStageService:
             mapping_count=len(self.mappings),
             sample_count=len(self.samples),
             loaded_run_name=self.loaded_run.name if self.loaded_run else None,
+            video_streaming=self._video_streaming,
+            video_peer_count=self.video_peer_count(),
         )
 
     def _ensure_sdk_importable(self, sdk_path: str | None) -> None:
