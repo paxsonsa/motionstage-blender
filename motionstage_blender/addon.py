@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import bpy
+import mathutils
 from bpy.props import (
     BoolProperty,
     CollectionProperty,
@@ -32,7 +34,11 @@ _TIMER_INTERVAL_SECONDS = 1.0 / 120.0
 _TAKE_PATTERN = re.compile(r"^(?P<base>.+?)_(?P<take>\d+)$")
 _LAST_SOURCE_CATALOG_REVISION = -1
 _LAST_LOGGED_STATE_SIGNATURE: str | None = None
+_POSE_LOG_SAMPLE_MOD = 12
+_POSE_LOG_COUNTERS: dict[tuple[str, str], int] = {}
 LOGGER = logging.getLogger("motionstage_blender.addon")
+_LIVE_ROTATION_RECALIBRATE_ANGLE_RAD = 2.2
+_LAST_LIVE_APPLY_MODE: RunMode | None = None
 _BASE_TARGET_ATTRIBUTE_ITEMS: list[tuple[str, str, str]] = [
     ("position", "Position", "Object location"),
     ("rotation_quaternion", "Rotation Quaternion", "Object quaternion rotation"),
@@ -42,6 +48,16 @@ _BASE_TARGET_ATTRIBUTE_ITEMS: list[tuple[str, str, str]] = [
 _SUPPORTED_BASE_TARGET_ATTRIBUTES = {item[0] for item in _BASE_TARGET_ATTRIBUTE_ITEMS}
 _SCENE_ID_PROP = "motionstage_scene_id"
 _OBJECT_ID_PROP = "motionstage_object_id"
+
+
+@dataclass
+class _LiveRotationCalibration:
+    baseline_wxyz: tuple[float, float, float, float]
+    anchor_wxyz: tuple[float, float, float, float]
+    previous_incoming_wxyz: tuple[float, float, float, float]
+
+
+_LIVE_ROTATION_CALIBRATIONS: dict[tuple[str, str], _LiveRotationCalibration] = {}
 
 
 def _raw_enum_value(settings: PropertyGroup, key: str, default: str = "") -> str:
@@ -91,6 +107,20 @@ def _source_output_enum_items(self: PropertyGroup, _context: bpy.types.Context):
     return items
 
 
+def _video_source_camera_items(_self: PropertyGroup, context: bpy.types.Context):
+    items = [("__active__", "Active Scene Camera", "Use the scene's active camera")]
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return items
+
+    cameras = sorted((obj for obj in scene.objects if obj.type == "CAMERA"), key=lambda obj: obj.name)
+    for camera in cameras:
+        items.append((camera.name, camera.name, f"Use camera '{camera.name}' as stream source"))
+    if not cameras:
+        items.append(("__none__", "No Cameras In Scene", "Add a camera to stream video"))
+    return items
+
+
 def _target_attribute_enum_items(self: PropertyGroup, context: bpy.types.Context):
     items = list(_BASE_TARGET_ATTRIBUTE_ITEMS)
 
@@ -117,6 +147,123 @@ def _custom_property_keys(target_object: bpy.types.Object) -> list[str]:
         if _is_supported_custom_property_value(value):
             keys.append(key)
     return keys
+
+
+def _quat_blender_wxyz_to_runtime_xyzw(value: Any) -> list[float]:
+    # Blender stores quaternions as [w, x, y, z], while MotionStage uses [x, y, z, w].
+    sequence = [float(part) for part in value]
+    return [sequence[1], sequence[2], sequence[3], sequence[0]]
+
+
+def _quat_runtime_xyzw_to_blender_wxyz(value: Any) -> list[float]:
+    sequence = [float(part) for part in value]
+    return [sequence[3], sequence[0], sequence[1], sequence[2]]
+
+
+def _quat_dot_wxyz(
+    lhs: tuple[float, float, float, float],
+    rhs: tuple[float, float, float, float],
+) -> float:
+    return (
+        lhs[0] * rhs[0]
+        + lhs[1] * rhs[1]
+        + lhs[2] * rhs[2]
+        + lhs[3] * rhs[3]
+    )
+
+
+def _quat_to_wxyz_tuple(quat: mathutils.Quaternion) -> tuple[float, float, float, float]:
+    return (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+
+
+def _quat_from_wxyz_tuple(
+    value: tuple[float, float, float, float],
+) -> mathutils.Quaternion:
+    quat = mathutils.Quaternion(value)
+    quat.normalize()
+    return quat
+
+
+def _rotation_calibration_key(
+    obj: bpy.types.Object,
+    attribute_name: str,
+) -> tuple[str, str]:
+    object_id = _ensure_uuid_property(obj, _OBJECT_ID_PROP)
+    return (object_id, attribute_name)
+
+
+def _clear_live_rotation_calibrations(reason: str) -> None:
+    if _LIVE_ROTATION_CALIBRATIONS:
+        LOGGER.debug("Live rotation calibration reset: %s", reason)
+    _LIVE_ROTATION_CALIBRATIONS.clear()
+
+
+def _apply_live_rotation_quaternion(
+    obj: bpy.types.Object,
+    attribute_name: str,
+    runtime_xyzw: Any,
+) -> list[float]:
+    incoming_wxyz_raw = tuple(_quat_runtime_xyzw_to_blender_wxyz(runtime_xyzw))
+    calibration_key = _rotation_calibration_key(obj, attribute_name)
+    calibration = _LIVE_ROTATION_CALIBRATIONS.get(calibration_key)
+
+    incoming_wxyz = incoming_wxyz_raw
+    if calibration is not None and _quat_dot_wxyz(calibration.previous_incoming_wxyz, incoming_wxyz) < 0:
+        # q and -q are equivalent; preserve shortest-path continuity.
+        incoming_wxyz = tuple(-component for component in incoming_wxyz)
+
+    incoming_quat = _quat_from_wxyz_tuple(incoming_wxyz)
+    if calibration is None:
+        baseline_quat = obj.rotation_quaternion.copy()
+        baseline_quat.normalize()
+        calibration = _LiveRotationCalibration(
+            baseline_wxyz=_quat_to_wxyz_tuple(baseline_quat),
+            anchor_wxyz=incoming_wxyz,
+            previous_incoming_wxyz=incoming_wxyz,
+        )
+        _LIVE_ROTATION_CALIBRATIONS[calibration_key] = calibration
+        LOGGER.debug(
+            "Live rotation calibration anchored object=%s attr=%s anchor_wxyz=%s baseline_wxyz=%s",
+            obj.name,
+            attribute_name,
+            calibration.anchor_wxyz,
+            calibration.baseline_wxyz,
+        )
+
+    baseline_quat = _quat_from_wxyz_tuple(calibration.baseline_wxyz)
+    anchor_quat = _quat_from_wxyz_tuple(calibration.anchor_wxyz)
+    delta_quat = anchor_quat.inverted() @ incoming_quat
+    delta_angle = abs(float(delta_quat.angle))
+    if delta_angle > _LIVE_ROTATION_RECALIBRATE_ANGLE_RAD:
+        # Re-anchor when upstream origin is re-zeroed mid-stream to avoid rotational snaps.
+        baseline_quat = obj.rotation_quaternion.copy()
+        baseline_quat.normalize()
+        calibration = _LiveRotationCalibration(
+            baseline_wxyz=_quat_to_wxyz_tuple(baseline_quat),
+            anchor_wxyz=incoming_wxyz,
+            previous_incoming_wxyz=incoming_wxyz,
+        )
+        _LIVE_ROTATION_CALIBRATIONS[calibration_key] = calibration
+        LOGGER.debug(
+            "Live rotation calibration re-anchored object=%s attr=%s delta_angle=%.4f",
+            obj.name,
+            attribute_name,
+            delta_angle,
+        )
+        delta_quat = mathutils.Quaternion((1.0, 0.0, 0.0, 0.0))
+
+    applied_quat = baseline_quat @ delta_quat
+    applied_quat.normalize()
+    applied_wxyz = _quat_to_wxyz_tuple(applied_quat)
+    calibration.previous_incoming_wxyz = incoming_wxyz
+    _LIVE_ROTATION_CALIBRATIONS[calibration_key] = calibration
+
+    obj.rotation_mode = "QUATERNION"
+    obj.rotation_quaternion[0] = applied_wxyz[0]
+    obj.rotation_quaternion[1] = applied_wxyz[1]
+    obj.rotation_quaternion[2] = applied_wxyz[2]
+    obj.rotation_quaternion[3] = applied_wxyz[3]
+    return [applied_wxyz[0], applied_wxyz[1], applied_wxyz[2], applied_wxyz[3]]
 
 
 def _all_target_attributes_for_object(target_object: bpy.types.Object) -> list[str]:
@@ -274,15 +421,10 @@ class MotionStageAddonState(PropertyGroup):
     active_mapping_index: IntProperty(default=-1)
 
     # Video streaming
-    video_resolution: EnumProperty(
-        name="Resolution",
-        items=[
-            ("720p", "720p (1280x720)", "1280x720"),
-            ("1080p", "1080p (1920x1080)", "1920x1080"),
-        ],
-        default="720p",
+    video_source_object: EnumProperty(
+        name="Source Camera",
+        items=_video_source_camera_items,
     )
-    video_fps: IntProperty(name="FPS", default=24, min=1, max=60)
 
 
 def _state(context: bpy.types.Context) -> MotionStageAddonState:
@@ -339,6 +481,10 @@ def _state_payload(settings: MotionStageAddonState) -> dict[str, Any]:
             "mapping_count": snapshot.mapping_count,
             "sample_count": snapshot.sample_count,
             "loaded_run_name": snapshot.loaded_run_name or "",
+            "video_status": snapshot.video_status,
+            "video_streaming": snapshot.video_streaming,
+            "video_peer_count": snapshot.video_peer_count,
+            "video_last_frame_age_ms": snapshot.video_last_frame_age_ms,
         },
         "sources": {
             "clients": [{"id": client_id, "name": name} for client_id, name, _desc in client_items],
@@ -451,7 +597,7 @@ def _build_object_attribute_specs(target_object: bpy.types.Object) -> list[dict[
             {
                 "name": "rotation_quaternion",
                 "type": "quatf",
-                "value": list(target_object.rotation_quaternion),
+                "value": _quat_blender_wxyz_to_runtime_xyzw(target_object.rotation_quaternion),
             }
         )
         target_object.rotation_mode = "XYZ"
@@ -503,7 +649,12 @@ def _build_scene_spec(context: bpy.types.Context, settings: MotionStageAddonStat
 def _selected_source_output(settings: MotionStageAddonState) -> str:
     if settings.mapping_source_mode == "ADVERTISED":
         available_outputs = _available_source_output_ids(settings)
-        value = _raw_enum_value(settings, "mapping_source_output_advertised", "__none__")
+        raw = str(settings.get("mapping_source_output_advertised", "")).strip()
+        if raw.isdigit():
+            idx = int(raw)
+            value = available_outputs[idx] if 0 <= idx < len(available_outputs) else "__none__"
+        else:
+            value = raw or "__none__"
         if value in available_outputs:
             return value
         if available_outputs:
@@ -551,12 +702,12 @@ def _reconcile_source_selection(settings: MotionStageAddonState) -> bool:
         resolved_output = output_ids[idx] if 0 <= idx < len(output_ids) else fallback_output
         settings.mapping_source_output_advertised = resolved_output
         changed = True
-
-    current_output = _raw_enum_value(settings, "mapping_source_output_advertised", "__none__")
-    desired_output = current_output if current_output in output_ids else fallback_output
-    if current_output != desired_output:
-        settings.mapping_source_output_advertised = desired_output
-        changed = True
+    else:
+        current_output = _raw_enum_value(settings, "mapping_source_output_advertised", "__none__")
+        desired_output = current_output if current_output in output_ids else fallback_output
+        if current_output != desired_output:
+            settings.mapping_source_output_advertised = desired_output
+            changed = True
 
     return changed
 
@@ -650,6 +801,81 @@ def _resolve_scene_object(object_name: str, object_id: str | None = None) -> bpy
     return None
 
 
+def _resolve_video_source_camera(
+    scene: bpy.types.Scene,
+    requested_name: str,
+) -> bpy.types.Object | None:
+    requested = requested_name.strip()
+    if requested and requested not in {"__active__", "__none__"}:
+        candidate = scene.objects.get(requested)
+        if candidate is not None and candidate.type == "CAMERA":
+            return candidate
+    return scene.camera
+
+
+def _effective_stream_dimensions(scene: bpy.types.Scene) -> tuple[int, int]:
+    render = scene.render
+    scale = max(1, int(render.resolution_percentage)) / 100.0
+    width = max(2, int(round(render.resolution_x * scale)))
+    height = max(2, int(round(render.resolution_y * scale)))
+    # H.264 encoders typically require even dimensions.
+    if width % 2 != 0:
+        width -= 1
+    if height % 2 != 0:
+        height -= 1
+    return max(2, width), max(2, height)
+
+
+def _effective_stream_fps(scene: bpy.types.Scene) -> int:
+    render = scene.render
+    fps_base = render.fps_base if render.fps_base > 0 else 1.0
+    fps = render.fps / fps_base
+    return max(1, int(round(fps)))
+
+
+def _log_pose_apply(
+    obj: bpy.types.Object,
+    attribute_name: str,
+    incoming_value: Any,
+) -> None:
+    if not LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    if attribute_name not in {"position", "rotation", "rotation_quaternion"}:
+        return
+
+    key = (obj.name, attribute_name)
+    next_count = _POSE_LOG_COUNTERS.get(key, 0) + 1
+    _POSE_LOG_COUNTERS[key] = next_count
+    if next_count % _POSE_LOG_SAMPLE_MOD != 0:
+        return
+
+    if attribute_name == "position":
+        LOGGER.debug(
+            "Live pose apply object=%s attr=%s incoming_xyz=%s applied_xyz=(%.4f, %.4f, %.4f)",
+            obj.name,
+            attribute_name,
+            tuple(float(v) for v in incoming_value[:3]),
+            obj.location[0],
+            obj.location[1],
+            obj.location[2],
+        )
+        return
+
+    LOGGER.debug(
+        "Live pose apply object=%s attr=%s incoming_xyzw=%s applied_wxyz=(%.6f, %.6f, %.6f, %.6f) applied_euler_xyz=(%.6f, %.6f, %.6f)",
+        obj.name,
+        attribute_name,
+        tuple(float(v) for v in incoming_value[:4]),
+        obj.rotation_quaternion[0],
+        obj.rotation_quaternion[1],
+        obj.rotation_quaternion[2],
+        obj.rotation_quaternion[3],
+        obj.rotation_euler[0],
+        obj.rotation_euler[1],
+        obj.rotation_euler[2],
+    )
+
+
 def _apply_sample_to_scene(
     object_name: str,
     attribute_name: str,
@@ -671,15 +897,21 @@ def _apply_sample_to_scene(
         obj.location[0] = float(value[0])
         obj.location[1] = float(value[1])
         obj.location[2] = float(value[2])
+        _log_pose_apply(obj, attribute_name, value)
         if frame is not None:
             obj.keyframe_insert(data_path="location", frame=frame)
         return True
     elif attribute_name in {"rotation", "rotation_quaternion"} and isinstance(value, (list, tuple)) and len(value) >= 4:
-        obj.rotation_mode = "QUATERNION"
-        obj.rotation_quaternion[0] = float(value[0])
-        obj.rotation_quaternion[1] = float(value[1])
-        obj.rotation_quaternion[2] = float(value[2])
-        obj.rotation_quaternion[3] = float(value[3])
+        if frame is None:
+            _apply_live_rotation_quaternion(obj, attribute_name, value)
+        else:
+            quat = _quat_runtime_xyzw_to_blender_wxyz(value)
+            obj.rotation_mode = "QUATERNION"
+            obj.rotation_quaternion[0] = quat[0]
+            obj.rotation_quaternion[1] = quat[1]
+            obj.rotation_quaternion[2] = quat[2]
+            obj.rotation_quaternion[3] = quat[3]
+        _log_pose_apply(obj, attribute_name, value)
         if frame is not None:
             obj.keyframe_insert(data_path="rotation_quaternion", frame=frame)
         return True
@@ -740,7 +972,7 @@ def _apply_loaded_run_keyframes(settings: MotionStageAddonState) -> int:
 
 
 def _live_update_timer() -> float:
-    global _LAST_SOURCE_CATALOG_REVISION
+    global _LAST_SOURCE_CATALOG_REVISION, _LAST_LIVE_APPLY_MODE
 
     try:
         if SERVICE.server is None:
@@ -768,6 +1000,11 @@ def _live_update_timer() -> float:
 
         settings = _state_or_none(bpy.context)
         runtime_changed = SERVICE.refresh_runtime_state_from_server()
+        if SERVICE.mode != _LAST_LIVE_APPLY_MODE:
+            _clear_live_rotation_calibrations(
+                f"mode changed {_LAST_LIVE_APPLY_MODE.value if _LAST_LIVE_APPLY_MODE else '<none>'} -> {SERVICE.mode.value}"
+            )
+            _LAST_LIVE_APPLY_MODE = SERVICE.mode
         if settings is not None and (catalog_changed or runtime_changed):
             _sync_state(settings)
             _sync_mappings(settings)
@@ -778,7 +1015,9 @@ def _live_update_timer() -> float:
             if settings.mapping_target_object != active_obj.name:
                 settings.mapping_target_object = active_obj.name
 
-        if applied_sample_count > 0 or catalog_changed or runtime_changed:
+        # Keep the 3D view redrawing while streaming so draw-handler capture
+        # continues even when no other state is changing.
+        if SERVICE.video_streaming or applied_sample_count > 0 or catalog_changed or runtime_changed:
             _tag_ui_for_redraw()
     except Exception:
         LOGGER.exception("Live update timer cycle failed")
@@ -1453,16 +1692,38 @@ class MOTIONSTAGE_OT_toggle_video_streaming(Operator):
             _stop_video_streaming()
             self.report({"INFO"}, "Video streaming stopped")
         else:
-            res = settings.video_resolution
-            if res == "1080p":
-                width, height = 1920, 1080
-            else:
-                width, height = 1280, 720
-            fps = settings.video_fps
+            scene = getattr(context, "scene", None)
+            if scene is None:
+                self.report({"ERROR"}, "No active scene")
+                return {"CANCELLED"}
+
+            requested_source = _raw_enum_value(settings, "video_source_object", "__active__")
+            source_camera = _resolve_video_source_camera(scene, requested_source)
+            if source_camera is None:
+                self.report(
+                    {"ERROR"},
+                    "No source camera is available (select a camera or set an active scene camera)",
+                )
+                return {"CANCELLED"}
+
+            width, height = _effective_stream_dimensions(scene)
+            fps = _effective_stream_fps(scene)
+            source_object_name = source_camera.name
+            settings.video_source_object = (
+                "__active__" if requested_source in {"", "__active__", "__none__"} else source_object_name
+            )
             try:
-                SERVICE.start_video_streaming(width, height, fps)
+                SERVICE.start_video_streaming(
+                    width,
+                    height,
+                    fps,
+                    source_object_name=source_object_name,
+                )
                 _start_video_draw_handler(context)
-                self.report({"INFO"}, f"Video streaming: {width}x{height} @ {fps}fps")
+                self.report(
+                    {"INFO"},
+                    f"Video streaming from '{source_object_name}': {width}x{height} @ {fps}fps",
+                )
             except Exception as err:
                 self.report({"ERROR"}, f"Failed to start video streaming: {err}")
                 return {"CANCELLED"}
@@ -1792,7 +2053,7 @@ def _draw_settings(
 
 def _draw_video(
     layout: bpy.types.UILayout,
-    _context: bpy.types.Context,
+    context: bpy.types.Context,
     settings: MotionStageAddonState,
     snapshot: ServiceSnapshot,
 ) -> None:
@@ -1808,11 +2069,27 @@ def _draw_video(
 
     col = layout.column(align=True)
     col.enabled = not snapshot.video_streaming
-    col.prop(settings, "video_resolution")
-    col.prop(settings, "video_fps")
+    col.prop(settings, "video_source_object", text="Source Camera")
+    if context.scene is not None:
+        selected_source = _raw_enum_value(settings, "video_source_object", "__active__")
+        resolved_source = _resolve_video_source_camera(context.scene, selected_source)
+        source_name = resolved_source.name if resolved_source is not None else "None"
+        col.label(text=f"Active Source: {source_name}")
+        width, height = _effective_stream_dimensions(context.scene)
+        fps = _effective_stream_fps(context.scene)
+        col.label(text=f"Render Stream: {width}x{height} @ {fps}fps")
+
+    if snapshot.video_status == "streaming":
+        layout.label(text="Status: Streaming", icon="LINKED")
+    elif snapshot.video_status == "configured":
+        layout.label(text="Status: Configured", icon="INFO")
+    else:
+        layout.label(text="Status: Unavailable", icon="UNLINKED")
 
     if snapshot.video_streaming:
         layout.label(text=f"Viewers: {snapshot.video_peer_count}", icon="LINKED")
+        if snapshot.video_last_frame_age_ms is not None:
+            layout.label(text=f"Last Frame: {snapshot.video_last_frame_age_ms} ms ago")
 
 
 # ---------------------------------------------------------------------------
