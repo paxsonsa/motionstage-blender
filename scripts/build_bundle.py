@@ -98,6 +98,27 @@ def _expand_bindings_wheel(wheel_path: Path, staging_root: Path) -> None:
         archive.extractall(site_packages)
 
 
+def _copy_python_sdk(python_sdk_dir: Path, staging_root: Path) -> None:
+    """Copy Python packages from sdk_dir into vendor/site-packages.
+
+    Looks for any top-level package directories (containing __init__.py)
+    and copies each one, so motionstage_sdk (and any siblings) are importable
+    alongside the compiled Rust extension.
+    """
+    site_packages = staging_root / "vendor" / "site-packages"
+    site_packages.mkdir(parents=True, exist_ok=True)
+    for candidate in sorted(python_sdk_dir.iterdir()):
+        if candidate.is_dir() and (candidate / "__init__.py").exists():
+            dest = site_packages / candidate.name
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(
+                candidate,
+                dest,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
+
+
 def _write_bundle_zip(staging_root: Path, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -115,6 +136,7 @@ def build_bundle(
     wheel_path: Path,
     output_dir: Path,
     python_tag: str | None,
+    python_sdk_dir: Path | None = None,
 ) -> Path:
     addon_version = _manifest_version(repo_root)
     wheel_python_tag, wheel_platform_tag = _wheel_tags(wheel_path)
@@ -127,6 +149,8 @@ def build_bundle(
         staging_root.mkdir(parents=True, exist_ok=True)
         _copy_addon_payload(repo_root, staging_root)
         _expand_bindings_wheel(wheel_path, staging_root)
+        if python_sdk_dir is not None:
+            _copy_python_sdk(python_sdk_dir, staging_root)
         _write_bundle_zip(staging_root, bundle_path)
 
     return bundle_path
@@ -163,6 +187,13 @@ def _parse_args() -> argparse.Namespace:
         default="",
         help="Optional python tag to embed in output name (for example: cp311).",
     )
+    parser.add_argument(
+        "--python-sdk-dir",
+        type=Path,
+        help="Directory containing the Python SDK source (e.g. python/). "
+             "Top-level packages found here (directories with __init__.py) are "
+             "copied into vendor/site-packages alongside the compiled extension.",
+    )
     return parser.parse_args()
 
 
@@ -174,11 +205,13 @@ def main() -> int:
         bindings_wheel_dir=args.bindings_wheel_dir,
         python_tag=python_tag,
     )
+    python_sdk_dir = args.python_sdk_dir.resolve() if args.python_sdk_dir else None
     bundle_path = build_bundle(
         repo_root=args.repo_root.resolve(),
         wheel_path=wheel_path.resolve(),
         output_dir=args.output_dir.resolve(),
         python_tag=python_tag,
+        python_sdk_dir=python_sdk_dir,
     )
     print(str(bundle_path))
     return 0

@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib.util
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -37,6 +38,14 @@ class ServiceSnapshot:
     loaded_run_name: str | None
     video_streaming: bool = False
     video_peer_count: int = 0
+    video_status: str = "unavailable"
+    video_last_frame_age_ms: int | None = None
+
+
+VIDEO_STATUS_UNAVAILABLE = "unavailable"
+VIDEO_STATUS_CONFIGURED = "configured"
+VIDEO_STATUS_STREAMING = "streaming"
+VIDEO_STREAM_ACTIVITY_WINDOW_NS = 2_000_000_000
 
 
 class MotionStageService:
@@ -79,6 +88,9 @@ class MotionStageService:
         self._video_width: int = 1280
         self._video_height: int = 720
         self._video_fps: int = 24
+        self._video_pixel_format: str = "rgba"
+        self._video_source_object_name: str | None = None
+        self._last_video_push_ns: int | None = None
 
     def attach_delegate(self, delegate: Any) -> None:
         self.delegate = delegate
@@ -96,7 +108,7 @@ class MotionStageService:
 
         if self._uses_sdk_server_factory:
             self._ensure_sdk_importable(sdk_path)
-        self.server = self._server_factory(name=server_name)
+        self.server = self._build_server(server_name)
         if self.delegate is not None:
             self.server.bind_delegate(self.delegate)
         self.endpoint = str(self.server.start())
@@ -106,6 +118,35 @@ class MotionStageService:
         self._seen_attribute_batches = False
         LOGGER.info("MotionStage service started at %s", self.endpoint)
         return self.endpoint
+
+    def _build_server(self, server_name: str) -> Any:
+        kwargs: dict[str, Any] = {"name": server_name}
+        if self._supports_server_kwarg("discoverable"):
+            kwargs["discoverable"] = True
+        if self._supports_server_kwarg("bind_addr"):
+            kwargs["bind_addr"] = "0.0.0.0:0"
+        try:
+            return self._server_factory(**kwargs)
+        except TypeError as err:
+            # Compatibility fallback for wrappers/lambdas that advertise **kwargs
+            # but delegate to constructors that only accept `name`.
+            if len(kwargs) == 1:
+                raise
+            message = str(err)
+            if "unexpected keyword argument" not in message:
+                raise
+            return self._server_factory(name=server_name)
+
+    def _supports_server_kwarg(self, kwarg_name: str) -> bool:
+        try:
+            signature = inspect.signature(self._server_factory)
+        except (TypeError, ValueError):
+            # Conservative fallback: unknown signature, avoid passing optional kwargs.
+            return False
+        parameters = signature.parameters.values()
+        if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+            return True
+        return kwarg_name in signature.parameters
 
     def stop(self) -> None:
         if self.server is None:
@@ -637,7 +678,13 @@ class MotionStageService:
 
     # --- Video streaming ---
 
-    def start_video_streaming(self, width: int, height: int, fps: int) -> None:
+    def start_video_streaming(
+        self,
+        width: int,
+        height: int,
+        fps: int,
+        source_object_name: str | None = None,
+    ) -> None:
         """Initialize the encoder and viewport capture for video streaming."""
         self._require_server()
         from .capture import ViewportCapture
@@ -651,6 +698,9 @@ class MotionStageService:
         self._video_width = width
         self._video_height = height
         self._video_fps = fps
+        requested_pixel_format = os.environ.get("MOTIONSTAGE_VIDEO_PIXEL_FORMAT", "").strip().lower()
+        self._video_pixel_format = "bgra" if requested_pixel_format == "bgra" else "rgba"
+        self._video_source_object_name = (source_object_name or "").strip() or None
 
         self.server.set_master_video_descriptor(
             VideoStreamDescriptor(
@@ -664,13 +714,29 @@ class MotionStageService:
             )
         )
 
-        self._video_capture = ViewportCapture(width, height)
+        self._video_capture = ViewportCapture(
+            width,
+            height,
+            camera_object_name=self._video_source_object_name,
+        )
         self._video_streaming = True
-        LOGGER.info("Video streaming started: %dx%d @ %dfps", width, height, fps)
+        self._last_video_push_ns = None
+        if self._video_source_object_name:
+            LOGGER.info(
+                "Video streaming started: %dx%d @ %dfps (source=%s)",
+                width,
+                height,
+                fps,
+                self._video_source_object_name,
+            )
+        else:
+            LOGGER.info("Video streaming started: %dx%d @ %dfps", width, height, fps)
+        LOGGER.info("Video pixel format: %s", self._video_pixel_format.upper())
 
     def stop_video_streaming(self) -> None:
         """Tear down viewport capture."""
         self._video_streaming = False
+        self._last_video_push_ns = None
         if self._video_capture is not None:
             self._video_capture.free()
             self._video_capture = None
@@ -685,9 +751,9 @@ class MotionStageService:
         return self._video_capture
 
     def push_captured_frame(self, context: Any) -> None:
-        """Capture and push a single video frame.
+        """Render the scene, read pixels, and push to the encoder.
 
-        Must be called from a draw handler (GPU context required).
+        Call from the POST_PIXEL draw handler.
         """
         if not self._video_streaming or self._video_capture is None:
             return
@@ -700,7 +766,12 @@ class MotionStageService:
 
         try:
             timestamp_ns = time.time_ns()
-            self.server.push_video_frame(frame_data, timestamp_ns)
+            push_bgra = getattr(self.server, "push_video_frame_bgra", None)
+            if self._video_pixel_format == "bgra" and callable(push_bgra):
+                push_bgra(frame_data, timestamp_ns)
+            else:
+                self.server.push_video_frame(frame_data, timestamp_ns)
+            self._last_video_push_ns = timestamp_ns
         except Exception:
             LOGGER.debug("Failed to push video frame", exc_info=True)
 
@@ -712,7 +783,28 @@ class MotionStageService:
         except Exception:
             return 0
 
+    def video_stream_status(self) -> tuple[str, int | None]:
+        if self.server is None or not self._video_streaming or self._video_capture is None:
+            return (VIDEO_STATUS_UNAVAILABLE, None)
+
+        now_ns = time.time_ns()
+        last_frame_age_ms: int | None = None
+        if self._last_video_push_ns is not None:
+            last_frame_age_ms = max(0, int((now_ns - self._last_video_push_ns) / 1_000_000))
+
+        has_recent_frame = (
+            self._last_video_push_ns is not None
+            and (now_ns - self._last_video_push_ns) <= VIDEO_STREAM_ACTIVITY_WINDOW_NS
+        )
+        has_viewers = self.video_peer_count() > 0
+        if has_viewers and has_recent_frame:
+            return (VIDEO_STATUS_STREAMING, last_frame_age_ms)
+
+        return (VIDEO_STATUS_CONFIGURED, last_frame_age_ms)
+
     def snapshot(self) -> ServiceSnapshot:
+        video_peer_count = self.video_peer_count()
+        video_status, video_last_frame_age_ms = self.video_stream_status()
         return ServiceSnapshot(
             is_connected=self.server is not None,
             endpoint=self.endpoint,
@@ -721,18 +813,20 @@ class MotionStageService:
             sample_count=len(self.samples),
             loaded_run_name=self.loaded_run.name if self.loaded_run else None,
             video_streaming=self._video_streaming,
-            video_peer_count=self.video_peer_count(),
+            video_peer_count=video_peer_count,
+            video_status=video_status,
+            video_last_frame_age_ms=video_last_frame_age_ms,
         )
 
     def _ensure_sdk_importable(self, sdk_path: str | None) -> None:
-        if self._sdk_importable():
-            return
-
-        for candidate in self._sdk_path_candidates(sdk_path):
+        candidates = self._sdk_path_candidates(sdk_path)
+        # Insert in reverse so the first candidate retains highest priority at sys.path[0].
+        for candidate in reversed(candidates):
             if candidate not in sys.path:
                 sys.path.insert(0, candidate)
-            if self._sdk_importable():
-                return
+
+        if self._sdk_importable():
+            return
 
         raise RuntimeError(
             "motionstage_sdk is not importable. Install it into Blender Python, "
@@ -744,11 +838,14 @@ class MotionStageService:
         if sdk_path:
             candidates.append(str(Path(sdk_path).expanduser()))
 
+        # Prefer bundled SDK payload when available to avoid accidentally importing
+        # stale system/user installs that may be ABI-incompatible with Blender.
+        candidates.extend(self._bundled_sdk_path_candidates())
+
         for env_name in ("MOTIONSTAGE_SDK_PATH", "CINEMOTION_PYTHON_PATH"):
             env_value = os.environ.get(env_name, "").strip()
             if env_value:
                 candidates.append(str(Path(env_value).expanduser()))
-        candidates.extend(self._bundled_sdk_path_candidates())
 
         deduped: list[str] = []
         seen: set[str] = set()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import time
 from uuid import UUID
 
 from motionstage_blender.delegate import MotionStageDelegate
@@ -38,6 +39,7 @@ class FakeServer:
         self.reset_scene_calls: list[str | None] = []
         self.commit_scene_calls: list[str | None] = []
         self.commit_object_calls: list[tuple[str, str | None]] = []
+        self._video_peer_count = 0
 
     def bind_delegate(self, delegate):
         self.delegate = delegate
@@ -96,6 +98,21 @@ class FakeServer:
         self.commit_object_calls.append((str(object_id), scene_id))
         return 3
 
+    def video_peer_count(self) -> int:
+        return int(self._video_peer_count)
+
+
+class FakeServerWithDiscoveryArgs(FakeServer):
+    def __init__(
+        self,
+        name: str = "motionstage",
+        discoverable: bool = False,
+        bind_addr: str | None = None,
+    ):
+        super().__init__(name=name)
+        self.discoverable = discoverable
+        self.bind_addr = bind_addr
+
 
 class IncrementingClock:
     def __init__(self, initial: int = 1_000_000_000):
@@ -153,6 +170,16 @@ def test_mode_allowlist_roundtrip(tmp_path: Path):
     allow = ["00000000-0000-0000-0000-000000000111"]
     service.set_mode_control_allowlist(allow)
     assert service.mode_control_allowlist() == allow
+
+
+def test_service_start_passes_discovery_kwargs_when_supported():
+    service = MotionStageService(server_factory=lambda **kwargs: FakeServerWithDiscoveryArgs(**kwargs))
+    endpoint = service.start(server_name="unit")
+
+    assert endpoint == "127.0.0.1:7788"
+    assert isinstance(service.server, FakeServerWithDiscoveryArgs)
+    assert service.server.discoverable is True
+    assert service.server.bind_addr == "0.0.0.0:0"
 
 
 def test_service_mapping_crud(tmp_path: Path):
@@ -264,6 +291,26 @@ def test_live_mode_attribute_batch_is_ephemeral_not_persisted():
     assert len(service.samples) == 0
     drained = service.drain_pending_samples(limit=16)
     assert len(drained) == 1
+
+
+def test_video_snapshot_status_transitions(tmp_path: Path):
+    service = _service(tmp_path)
+    assert service.server is not None
+
+    snapshot = service.snapshot()
+    assert snapshot.video_status == "unavailable"
+    assert snapshot.video_last_frame_age_ms is None
+
+    service._video_streaming = True  # noqa: SLF001 - deliberate test setup
+    service._video_capture = object()  # noqa: SLF001 - deliberate test setup
+    snapshot = service.snapshot()
+    assert snapshot.video_status == "configured"
+
+    service.server._video_peer_count = 1
+    service._last_video_push_ns = time.time_ns()  # noqa: SLF001 - deliberate test setup
+    snapshot = service.snapshot()
+    assert snapshot.video_status == "streaming"
+    assert snapshot.video_peer_count == 1
 
 
 def test_build_keyframe_plan_uses_relative_time_offsets():
@@ -423,6 +470,32 @@ def test_sdk_path_candidates_include_bundled_vendor_site_packages(tmp_path: Path
     candidates = service._sdk_path_candidates(None)
 
     assert str(bundled_site_packages) in candidates
+
+
+def test_sdk_path_candidates_prioritize_explicit_then_bundled_then_env(tmp_path: Path, monkeypatch):
+    explicit = tmp_path / "explicit-sdk"
+    bundled_site_packages = tmp_path / "vendor" / "site-packages"
+    env_sdk = tmp_path / "env-sdk"
+    env_cinemotion = tmp_path / "cinemotion-sdk"
+
+    explicit.mkdir(parents=True, exist_ok=True)
+    bundled_site_packages.mkdir(parents=True, exist_ok=True)
+    env_sdk.mkdir(parents=True, exist_ok=True)
+    env_cinemotion.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("MOTIONSTAGE_SDK_PATH", str(env_sdk))
+    monkeypatch.setenv("CINEMOTION_PYTHON_PATH", str(env_cinemotion))
+
+    service = MotionStageService(server_factory=lambda **kwargs: FakeServer(**kwargs))
+    monkeypatch.setattr(service, "_addon_root", lambda: tmp_path)
+    candidates = service._sdk_path_candidates(str(explicit))
+
+    assert candidates[:4] == [
+        str(explicit),
+        str(bundled_site_packages),
+        str(env_sdk),
+        str(env_cinemotion),
+    ]
 
 
 def test_unassigned_mapping_can_be_bound_and_unbound_later(tmp_path: Path):

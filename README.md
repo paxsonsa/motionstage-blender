@@ -24,6 +24,14 @@ It supports:
 - take-numbered run naming with auto-increment
 - save/load run files (`.msrun.json`)
 - auto-apply loaded runs to Blender keyframes (optional toggle)
+- video streaming panel with explicit server state indicator:
+  - `Unavailable` (stream not configured/running)
+  - `Configured` (stream configured but no active viewer+frame heartbeat)
+  - `Streaming` (active viewers and fresh frame heartbeat)
+- video stream parameters are derived from Blender scene settings:
+  - source camera = selected `Source Camera` camera dropdown (or active scene camera fallback)
+  - resolution = `Scene > Output > Resolution` (including percentage scale)
+  - frame-rate = `Scene > Output > Frame Rate`
 
 ## Repo Initialization
 
@@ -87,6 +95,7 @@ python -m maturin build \
 ```bash
 python scripts/build_bundle.py \
   --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
+  --python-sdk-dir /Users/apaxson/work/projects/MotionStage/python \
   --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
   --python-tag cp311
 ```
@@ -183,6 +192,7 @@ From `/Users/apaxson/work/projects/motionstage-blender`:
 ```bash
 python scripts/build_bundle.py \
   --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
+  --python-sdk-dir /Users/apaxson/work/projects/MotionStage/python \
   --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
   --python-tag cp311
 
@@ -196,7 +206,7 @@ python scripts/build_bundle.py \
 
 ```bash
 MOTIONSTAGE_BLENDER_LOG_LEVEL=DEBUG \
-/Applications/Blender.app/Contents/MacOS/Blender --python-use-system-env
+/Applications/Blender.app/Contents/MacOS/Blender
 ```
 
 ### 4) Runtime use
@@ -219,6 +229,28 @@ In simulator:
 2. Rebuild/reinstall bundled add-on extension zip.
 3. Restart Blender (required to avoid stale add-on/runtime state).
 4. Retest simulator connection and streaming.
+
+## Troubleshooting: `motionstage_sdk_rust` Native Extension Error
+
+If you see:
+
+`motionstage_sdk_rust native extension is required; install/rebuild the SDK in the current Python environment`
+
+use this checklist:
+
+1. Rebuild the bindings wheel and bundled extension zip.
+2. Ensure bundle build includes `--python-sdk-dir /path/to/MotionStage/python`.
+3. Reinstall the extension zip (`--command extension install-file ...`).
+4. Launch Blender without `--python-use-system-env`.
+5. Keep the panel `SDK Path` empty when using bundled vendor dependencies.
+   - bundled `vendor/site-packages` is preferred before env-path fallbacks.
+6. Unset overrides before launch:
+
+```bash
+unset MOTIONSTAGE_SDK_PATH CINEMOTION_PYTHON_PATH PYTHONPATH
+```
+
+Note: `-python-use-system-env` (single dash) is invalid; if needed, use `--python-use-system-env`.
 
 ## Legacy Install (Optional)
 
