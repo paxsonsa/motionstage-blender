@@ -71,32 +71,78 @@ python -m pip install -e .[dev]
 python -m pytest -q
 ```
 
+## Tight Dev Loop
+
+The add-on is Python; the in-process server is the Rust PyO3 extension
+(`motionstage_sdk_rust`). They rebuild differently:
+
+| You changed | Build step | Reload |
+| --- | --- | --- |
+| Add-on Python (`motionstage_blender/*.py`) | none | Blender → F3 → **Reload Scripts** |
+| SDK Python (`../cinemotion/python/motionstage_sdk/*.py`) | none (vendored via symlink) | Blender → **Reload Scripts** |
+| Rust (`../cinemotion/crates/...`, server, media) | `scripts/dev-rebuild.sh` | **restart Blender** (a compiled module can't hot-reload) |
+
+One command rebuilds the Rust SDK, vendors it into `vendor/site-packages/` (the
+add-on's auto-discovered SDK path: compiled extension from the wheel + a symlink
+to the live SDK python), and runs a headless smoke test:
+
+```bash
+scripts/dev-rebuild.sh              # rebuild Rust + vendor + headless smoke (~20s)
+scripts/dev-rebuild.sh --addon-only # skip the Rust build (Python-only changes)
+```
+
+The headless smoke (`scripts/smoke_runtime.py`, run via `blender --background
+--factory-startup`) confirms the add-on registers, the compiled SDK imports, and
+the in-process server starts and accepts the off-thread video-push path — without
+opening the GUI. It exits non-zero on failure, so it gates the loop.
+
+### One-time: load the add-on live from this repo
+
+So Python edits reload without reinstalling, symlink the repo in as a live Blender
+extension once:
+
+```bash
+scripts/dev-rebuild.sh --link   # symlink this repo into Blender's user extensions dir
+```
+
+Restart Blender once after linking. From then on: Python edits → **Reload Scripts**;
+Rust edits → `scripts/dev-rebuild.sh` → restart Blender. Prefer a clean reinstall
+each time instead? Use `scripts/dev-rebuild.sh --install`.
+
+Env overrides (defaults): `CINEMOTION_DIR=../cinemotion`,
+`BLENDER=/Applications/Blender.app/Contents/MacOS/Blender`, `PYTHON_TAG=cp311`,
+`BLENDER_EXT_DIR=~/Library/Application Support/Blender/4.5/extensions/user_default`.
+
 ## Build Bundled Extension Zip (SDK Included)
+
+> For day-to-day iteration use the **Tight Dev Loop** above. This section is the
+> manual/CI bundle build that `scripts/dev-rebuild.sh` automates.
 
 This repository includes a build script that combines:
 - Blender add-on payload (`__init__.py`, `blender_manifest.toml`, `motionstage_blender/`)
 - MotionStage Python bindings wheel contents under `vendor/site-packages/`
 
 The add-on automatically checks `vendor/site-packages` as an SDK import path fallback.
+Paths below are relative to this repo root; the Rust runtime lives in the sibling
+`../cinemotion` checkout (the `motionstage` symlink points there).
 
-1. Build bindings wheel in the MotionStage main repository (`MotionStage`):
+1. Build the bindings wheel from the Rust runtime repo (`cinemotion`):
 
 ```bash
 python -m maturin build \
-  --manifest-path /Users/apaxson/work/projects/MotionStage/crates/motionstage-sdk-python/Cargo.toml \
+  --manifest-path ../cinemotion/crates/motionstage-sdk-python/Cargo.toml \
   --release \
   --features extension-module \
-  -i python \
-  -o /Users/apaxson/work/projects/MotionStage/target/wheels
+  -o ../cinemotion/target/wheels
 ```
 
 2. Build bundled add-on zip in this repository:
 
 ```bash
 python scripts/build_bundle.py \
-  --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
-  --python-sdk-dir /Users/apaxson/work/projects/MotionStage/python \
-  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
+  --bindings-wheel-dir ../cinemotion/target/wheels \
+  --python-sdk-dir ../cinemotion/python \
+  --output-dir dist \
   --python-tag cp311
 ```
 
@@ -106,7 +152,7 @@ python scripts/build_bundle.py \
 /Applications/Blender.app/Contents/MacOS/Blender \
   --command extension install-file \
   -r user_default \
-  -e /Users/apaxson/work/projects/motionstage-blender/dist/<generated-bundle-zip>.zip
+  -e dist/<generated-bundle-zip>.zip
 ```
 
 4. Open either panel location listed above and click **Start Runtime**.

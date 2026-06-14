@@ -11,3 +11,6 @@ dist/
 build/
 release/
 *.zip
+
+# Vendored SDK payload for the dev loop (scripts/dev-rebuild.sh)
+vendor/
