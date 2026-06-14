@@ -44,7 +44,13 @@ def _compute_addon_hash() -> str:
 
 _ADDON_HASH = _compute_addon_hash()
 SERVICE.attach_delegate(DELEGATE)
-_TIMER_INTERVAL_SECONDS = 1.0 / 120.0
+_TIMER_INTERVAL_SECONDS = 1.0 / 120.0          # active tick (Live/Recording): drain motion fast
+_TIMER_INTERVAL_STREAMING_S = 1.0 / 30.0       # idle + video streaming: keep the viewport redrawing
+_TIMER_INTERVAL_IDLE_S = 1.0 / 15.0            # idle: only catch mode/catalog changes
+_SOURCES_POLL_INTERVAL_S = 1.0                 # re-poll client/source catalog (changes on connect/disconnect)
+_RUNTIME_POLL_INTERVAL_S = 0.25                # re-poll mode + metrics
+_last_sources_poll_time: float = 0.0
+_last_runtime_poll_time: float = 0.0
 _TAKE_PATTERN = re.compile(r"^(?P<base>.+?)_(?P<take>\d+)$")
 _LAST_SOURCE_CATALOG_REVISION = -1
 _LAST_LOGGED_STATE_SIGNATURE: str | None = None
@@ -1118,10 +1124,11 @@ def _apply_loaded_run_keyframes(settings: MotionStageAddonState) -> int:
 
 def _live_update_timer() -> float:
     global _LAST_SOURCE_CATALOG_REVISION, _LAST_LIVE_APPLY_MODE, _last_scene_state_log_time
+    global _last_sources_poll_time, _last_runtime_poll_time
 
     try:
         if SERVICE.server is None:
-            return _TIMER_INTERVAL_SECONDS
+            return _TIMER_INTERVAL_IDLE_S
 
         now = time.monotonic()
         if now - _last_scene_state_log_time >= 5.0:
@@ -1148,14 +1155,25 @@ def _live_update_timer() -> float:
         if applied_sample_count > 0:
             _update_view_layer()
 
-        catalog_changed = SERVICE.refresh_sources_from_server()
+        # Re-poll the client/source catalog at a low rate -- it only changes on
+        # connect/disconnect, so polling it every tick burns CPU for nothing.
+        catalog_changed = False
+        if now - _last_sources_poll_time >= _SOURCES_POLL_INTERVAL_S:
+            _last_sources_poll_time = now
+            catalog_changed = SERVICE.refresh_sources_from_server()
         current_revision = SERVICE.source_catalog_revision()
         if current_revision != _LAST_SOURCE_CATALOG_REVISION:
             _LAST_SOURCE_CATALOG_REVISION = current_revision
             catalog_changed = True
 
+        # Re-poll mode + metrics at a modest rate. User-driven mode changes are
+        # already reflected immediately via the optimistic local write, so this
+        # poll only needs to catch externally-driven changes.
         settings = _state_or_none(bpy.context)
-        runtime_changed = SERVICE.refresh_runtime_state_from_server()
+        runtime_changed = False
+        if now - _last_runtime_poll_time >= _RUNTIME_POLL_INTERVAL_S:
+            _last_runtime_poll_time = now
+            runtime_changed = SERVICE.refresh_runtime_state_from_server()
         if SERVICE.mode != _LAST_LIVE_APPLY_MODE:
             _clear_live_rotation_calibrations(
                 f"mode changed {_LAST_LIVE_APPLY_MODE.value if _LAST_LIVE_APPLY_MODE else '<none>'} -> {SERVICE.mode.value}"
@@ -1179,7 +1197,21 @@ def _live_update_timer() -> float:
     except Exception:
         LOGGER.exception("Live update timer cycle failed")
 
-    return _TIMER_INTERVAL_SECONDS
+    return _live_timer_interval()
+
+
+def _live_timer_interval() -> float:
+    # Tick fast only when motion is actually flowing (Live/Recording). At rest,
+    # drop to a low rate so the in-process server doesn't peg a core; while
+    # streaming (any mode) keep redrawing at ~video fps for draw-handler capture.
+    try:
+        if SERVICE.mode in (RunMode.LIVE, RunMode.RECORDING):
+            return _TIMER_INTERVAL_SECONDS
+        if SERVICE.video_streaming:
+            return _TIMER_INTERVAL_STREAMING_S
+    except Exception:
+        return _TIMER_INTERVAL_SECONDS
+    return _TIMER_INTERVAL_IDLE_S
 
 
 def _tag_ui_for_redraw() -> None:
