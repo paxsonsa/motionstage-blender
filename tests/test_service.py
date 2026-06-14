@@ -366,7 +366,7 @@ def test_source_output_items_use_human_readable_labels():
     assert "(ipad-9)" in output_desc
 
 
-def test_refresh_sources_from_server_replaces_stale_local_catalog():
+def test_poller_client_event_is_log_only_refresh_is_catalog_authority():
     server = FakeServer()
     server._sessions = [
         {
@@ -378,9 +378,15 @@ def test_refresh_sources_from_server_replaces_stale_local_catalog():
     ]
     service = MotionStageService(server_factory=lambda **kwargs: server)
     service.start(server_name="unit", scene_name="shot")
-    service.capture_client_event({"kind": "upsert", "device_id": "ghost-device"})
-    assert service.source_catalog_dirty() is True
 
+    # capture_client_event runs on the SDK poller's background thread and is now
+    # log-only: it must NOT mutate the catalog. A spurious "ghost" client event
+    # therefore cannot leak into the local catalog.
+    service.capture_client_event({"kind": "upsert", "device_id": "ghost-device"})
+    assert "ghost-device" not in [item[0] for item in service.client_items()]
+
+    # refresh_sources_from_server() is the single writer; it rebuilds the catalog
+    # from the authoritative server sessions on the Blender main thread.
     assert service.refresh_sources_from_server() is True
     assert [item[0] for item in service.client_items()] == ["ipad-9"]
     assert [item[0] for item in service.source_output_items()] == ["ipad-9.demo.position"]

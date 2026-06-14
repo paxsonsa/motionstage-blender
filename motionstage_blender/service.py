@@ -377,50 +377,34 @@ class MotionStageService:
         LOGGER.debug("Event captured: %s", kind)
 
     def capture_mode_event(self, event: dict[str, Any]) -> None:
+        # Log-only. `self.mode` is owned by the Blender main thread via
+        # refresh_runtime_state_from_server(), which polls the authoritative
+        # server.mode() every timer tick (~8ms). This handler runs on the SDK
+        # event-poller *background* thread; mutating self.mode here made it a
+        # second writer and the source of cross-thread mode races. The
+        # main-thread poll is both faster and the single source of truth, so we
+        # no longer mutate state here — we only surface the event for diagnostics.
         mode_value = str(event.get("mode") or "").strip()
         mapped_mode = self._mode_from_server_value(mode_value)
-        if mapped_mode is None or mapped_mode == self.mode:
-            return
-        self.mode = mapped_mode
-        LOGGER.info("Mode synchronized from server event: %s", self.mode.value)
+        if mapped_mode is not None and mapped_mode != self.mode:
+            LOGGER.debug("Mode event from server (applied on main thread): %s", mapped_mode.value)
 
     def capture_client_event(self, event: dict[str, Any]) -> None:
+        # Log-only. The source/client catalog (_client_names,
+        # _client_source_outputs, _source_outputs) is owned by the Blender main
+        # thread via refresh_sources_from_server(), which rebuilds it from the
+        # authoritative server.sessions() every timer tick. This handler runs on
+        # the SDK event-poller *background* thread; mutating the catalog here was
+        # a redundant second writer and the root of the cross-thread catalog
+        # races (KeyError / dict-changed-size, ping-ponging entries). It is now a
+        # no-op signal — the main-thread refresh is the single source of truth.
         client_id = self._extract_client_id(event) or "unknown"
         kind = str(event.get("kind") or event.get("event") or "unknown").strip().lower()
-        LOGGER.debug("Client event received: kind=%s client_id=%s", kind, client_id)
-        if kind in {"remove", "removed", "delete", "deleted"} and client_id != "unknown":
-            if client_id in self._client_names or client_id in self._client_source_outputs:
-                self._client_names.pop(client_id, None)
-                self._client_source_outputs.pop(client_id, None)
-                self._rebuild_source_outputs()
-                self._clear_disconnected_mapping_sources(set(self._client_names.keys()))
-                self._bump_source_catalog_revision()
-                LOGGER.info("Client removed from catalog: client_id=%s", client_id)
-        elif kind in {"upsert", "add", "added", "update", "updated"} and client_id != "unknown":
-            device_name = str(event.get("device_name") or client_id).strip() or client_id
-            raw_advertised = event.get("advertised_attributes") or []
-            if isinstance(raw_advertised, dict):
-                raw_advertised = list(raw_advertised.values())
-            elif not isinstance(raw_advertised, (list, tuple, set)):
-                raw_advertised = [raw_advertised] if raw_advertised else []
-            normalized_outputs: set[str] = set()
-            for attribute in raw_advertised:
-                source_output = self._normalize_source_output(str(attribute), client_id=client_id)
-                if source_output:
-                    normalized_outputs.add(source_output)
-            previous_name = self._client_names.get(client_id)
-            previous_outputs = self._client_source_outputs.get(client_id, set())
-            if previous_name != device_name or previous_outputs != normalized_outputs:
-                self._client_names[client_id] = device_name
-                self._client_source_outputs[client_id] = normalized_outputs
-                self._rebuild_source_outputs()
-                self._bump_source_catalog_revision()
-                LOGGER.info(
-                    "Client catalog updated: client_id=%s sources=%d",
-                    client_id,
-                    len(normalized_outputs),
-                )
-        self._source_catalog_dirty = True
+        LOGGER.debug(
+            "Client event from server (applied on main thread): kind=%s client_id=%s",
+            kind,
+            client_id,
+        )
 
     def capture_attribute_batch(
         self,
