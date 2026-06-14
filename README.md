@@ -136,17 +136,23 @@ python -m maturin build \
   -o ../cinemotion/target/wheels
 ```
 
-2. Build bundled add-on zip in this repository:
+2. Build bundled add-on zip in this repository (pass the wheel explicitly — the
+   wheels dir may contain older/renamed wheels that the `--bindings-wheel-dir`
+   form refuses to disambiguate):
 
 ```bash
 python scripts/build_bundle.py \
-  --bindings-wheel-dir ../cinemotion/target/wheels \
+  --bindings-wheel ../cinemotion/target/wheels/motionstage_sdk_python-*.whl \
   --python-sdk-dir ../cinemotion/python \
   --output-dir dist \
   --python-tag cp311
 ```
 
-3. Install the generated zip from Blender Extensions UI (or via CLI):
+3. Install the generated zip into Blender — GUI or CLI:
+
+   - GUI: Blender → Edit → Preferences → Get Extensions → ▼ → **Install from Disk…**
+     → pick `dist/<generated-bundle-zip>.zip`.
+   - CLI:
 
 ```bash
 /Applications/Blender.app/Contents/MacOS/Blender \
@@ -154,6 +160,9 @@ python scripts/build_bundle.py \
   -r user_default \
   -e dist/<generated-bundle-zip>.zip
 ```
+
+   Restart Blender after installing. (`scripts/dev-rebuild.sh --install` does
+   steps 1–3 in one shot.)
 
 4. Open either panel location listed above and click **Start Runtime**.
 5. Optional console logging verbosity:
