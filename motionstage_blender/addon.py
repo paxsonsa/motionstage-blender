@@ -76,6 +76,16 @@ class _LiveRotationCalibration:
 _LIVE_ROTATION_CALIBRATIONS: dict[tuple[str, str], _LiveRotationCalibration] = {}
 
 
+@dataclass
+class _LivePositionCalibration:
+    baseline_location: tuple[float, float, float]
+    baseline_quat_wxyz: tuple[float, float, float, float]
+    anchor_position: tuple[float, float, float]
+
+
+_LIVE_POSITION_CALIBRATIONS: dict[tuple[str, str], _LivePositionCalibration] = {}
+
+
 def _raw_enum_value(settings: PropertyGroup, key: str, default: str = "") -> str:
     # Dynamic enums can leave stale numeric IDProperty indices after item list changes.
     # Check raw storage first to avoid noisy enum warnings from resolved access.
@@ -222,6 +232,66 @@ def _clear_live_rotation_calibrations(reason: str) -> None:
     if _LIVE_ROTATION_CALIBRATIONS:
         LOGGER.debug("Live rotation calibration reset: %s", reason)
     _LIVE_ROTATION_CALIBRATIONS.clear()
+
+
+def _clear_live_position_calibrations(reason: str) -> None:
+    if _LIVE_POSITION_CALIBRATIONS:
+        LOGGER.debug("Live position calibration reset: %s", reason)
+    _LIVE_POSITION_CALIBRATIONS.clear()
+
+
+def _position_camera_relative_enabled() -> bool:
+    settings = _state_or_none(bpy.context)
+    if settings is None:
+        return False
+    return getattr(settings, "position_routing", "WORLD") == "CAMERA_RELATIVE"
+
+
+def _apply_live_position_camera_relative(
+    obj: bpy.types.Object,
+    attribute_name: str,
+    value: Any,
+) -> None:
+    # Route live position through the object's rest orientation so device
+    # "forward" follows where the object points, instead of a fixed world axis.
+    # Mirrors the live-rotation baseline/anchor scheme: on the first sample,
+    # capture the object's rest location + world orientation and the device's
+    # current position as the anchor; each later sample applies the device
+    # displacement (incoming - anchor) rotated into the rest orientation.
+    incoming = mathutils.Vector((float(value[0]), float(value[1]), float(value[2])))
+    key = _rotation_calibration_key(obj, attribute_name)
+    calibration = _LIVE_POSITION_CALIBRATIONS.get(key)
+    if calibration is None:
+        baseline_quat = obj.matrix_world.to_quaternion()
+        baseline_quat.normalize()
+        calibration = _LivePositionCalibration(
+            baseline_location=tuple(float(component) for component in obj.location),
+            baseline_quat_wxyz=_quat_to_wxyz_tuple(baseline_quat),
+            anchor_position=(incoming.x, incoming.y, incoming.z),
+        )
+        _LIVE_POSITION_CALIBRATIONS[key] = calibration
+        LOGGER.debug(
+            "Live position calibration anchored object=%s baseline_loc=%s anchor=%s",
+            obj.name,
+            calibration.baseline_location,
+            calibration.anchor_position,
+        )
+
+    baseline_location = mathutils.Vector(calibration.baseline_location)
+    anchor_position = mathutils.Vector(calibration.anchor_position)
+    baseline_quat = _quat_from_wxyz_tuple(calibration.baseline_quat_wxyz)
+
+    # delta = device displacement since the anchor (in the iOS-converted axes).
+    # baseline_quat rotates that displacement into the object's rest orientation,
+    # the same composition the live-rotation path uses, so "forward" tracks the
+    # object's facing. (If the live test shows the axis is off, this single
+    # rotation is the line to adjust.)
+    delta = incoming - anchor_position
+    applied = baseline_location + (baseline_quat @ delta)
+
+    obj.location[0] = applied.x
+    obj.location[1] = applied.y
+    obj.location[2] = applied.z
 
 
 def _apply_live_rotation_quaternion(
@@ -410,6 +480,20 @@ class MotionStageAddonState(PropertyGroup):
     playback_fps: IntProperty(name="Playback FPS", default=24, min=1, max=240)
     playback_start_frame: IntProperty(name="Start Frame", default=1, min=0)
     apply_on_load: BoolProperty(name="Auto Apply On Load", default=True)
+
+    position_routing: EnumProperty(
+        name="Position Routing",
+        description="How live device position drives the object during Live/Recording",
+        items=[
+            ("WORLD", "World", "Apply position in world axes (device forward maps to a fixed world axis)"),
+            (
+                "CAMERA_RELATIVE",
+                "Camera-Relative",
+                "Rotate position into the object's rest orientation so forward follows where it points",
+            ),
+        ],
+        default="WORLD",
+    )
 
     mapping_source_mode: EnumProperty(
         name="Source Mode",
@@ -951,9 +1035,12 @@ def _apply_sample_to_scene(
         return False
 
     if attribute_name == "position" and isinstance(value, (list, tuple)) and len(value) >= 3:
-        obj.location[0] = float(value[0])
-        obj.location[1] = float(value[1])
-        obj.location[2] = float(value[2])
+        if frame is None and _position_camera_relative_enabled():
+            _apply_live_position_camera_relative(obj, attribute_name, value)
+        else:
+            obj.location[0] = float(value[0])
+            obj.location[1] = float(value[1])
+            obj.location[2] = float(value[2])
         _log_pose_apply(obj, attribute_name, value)
         if frame is not None:
             obj.keyframe_insert(data_path="location", frame=frame)
@@ -1072,6 +1159,7 @@ def _live_update_timer() -> float:
             _clear_live_rotation_calibrations(
                 f"mode changed {_LAST_LIVE_APPLY_MODE.value if _LAST_LIVE_APPLY_MODE else '<none>'} -> {SERVICE.mode.value}"
             )
+            _clear_live_position_calibrations("mode changed")
             _LAST_LIVE_APPLY_MODE = SERVICE.mode
         if settings is not None and (catalog_changed or runtime_changed):
             _sync_state(settings)
@@ -2140,6 +2228,8 @@ def _draw_mappings(
     else:
         layout.prop(settings, "mapping_target_attribute_manual")
     layout.prop(settings, "mapping_component_mask")
+
+    layout.prop(settings, "position_routing")
 
     default_row = layout.row(align=True)
     default_row.enabled = _snapshot.is_connected
