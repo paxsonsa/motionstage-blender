@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -29,15 +31,29 @@ from .service import MotionStageService, ServiceSnapshot
 
 SERVICE = MotionStageService()
 DELEGATE = MotionStageDelegate(SERVICE)
+
+
+def _compute_addon_hash() -> str:
+    """Short MD5 hash of all .py files in the addon package for version verification."""
+    package_dir = Path(__file__).parent
+    h = hashlib.md5()
+    for f in sorted(package_dir.glob("*.py")):
+        h.update(f.read_bytes())
+    return h.hexdigest()[:8]
+
+
+_ADDON_HASH = _compute_addon_hash()
 SERVICE.attach_delegate(DELEGATE)
 _TIMER_INTERVAL_SECONDS = 1.0 / 120.0
 _TAKE_PATTERN = re.compile(r"^(?P<base>.+?)_(?P<take>\d+)$")
 _LAST_SOURCE_CATALOG_REVISION = -1
 _LAST_LOGGED_STATE_SIGNATURE: str | None = None
-_POSE_LOG_SAMPLE_MOD = 12
+_POSE_LOG_SAMPLE_MOD = 60
 _POSE_LOG_COUNTERS: dict[tuple[str, str], int] = {}
 LOGGER = logging.getLogger("motionstage_blender.addon")
 _LIVE_ROTATION_RECALIBRATE_ANGLE_RAD = 2.2
+_last_diag_log_time: float = 0.0
+_last_scene_state_log_time: float = 0.0
 _LAST_LIVE_APPLY_MODE: RunMode | None = None
 _BASE_TARGET_ATTRIBUTE_ITEMS: list[tuple[str, str, str]] = [
     ("position", "Position", "Object location"),
@@ -838,9 +854,40 @@ def _log_pose_apply(
     attribute_name: str,
     incoming_value: Any,
 ) -> None:
-    if not LOGGER.isEnabledFor(logging.DEBUG):
-        return
     if attribute_name not in {"position", "rotation", "rotation_quaternion"}:
+        return
+
+    # Time-based INFO diagnostic (~1/sec)
+    global _last_diag_log_time
+    now = time.monotonic()
+    if now - _last_diag_log_time >= 1.0:
+        _last_diag_log_time = now
+        if attribute_name == "position":
+            LOGGER.info(
+                "Motion diag object=%s attr=%s incoming_xyz=%s applied_xyz=(%.4f, %.4f, %.4f)",
+                obj.name,
+                attribute_name,
+                tuple(float(v) for v in incoming_value[:3]),
+                obj.location[0],
+                obj.location[1],
+                obj.location[2],
+            )
+        else:
+            LOGGER.info(
+                "Motion diag object=%s attr=%s incoming_xyzw=%s applied_wxyz=(%.6f, %.6f, %.6f, %.6f) applied_euler_xyz=(%.6f, %.6f, %.6f)",
+                obj.name,
+                attribute_name,
+                tuple(float(v) for v in incoming_value[:4]),
+                obj.rotation_quaternion[0],
+                obj.rotation_quaternion[1],
+                obj.rotation_quaternion[2],
+                obj.rotation_quaternion[3],
+                obj.rotation_euler[0],
+                obj.rotation_euler[1],
+                obj.rotation_euler[2],
+            )
+
+    if not LOGGER.isEnabledFor(logging.DEBUG):
         return
 
     key = (obj.name, attribute_name)
@@ -972,11 +1019,22 @@ def _apply_loaded_run_keyframes(settings: MotionStageAddonState) -> int:
 
 
 def _live_update_timer() -> float:
-    global _LAST_SOURCE_CATALOG_REVISION, _LAST_LIVE_APPLY_MODE
+    global _LAST_SOURCE_CATALOG_REVISION, _LAST_LIVE_APPLY_MODE, _last_scene_state_log_time
 
     try:
         if SERVICE.server is None:
             return _TIMER_INTERVAL_SECONDS
+
+        now = time.monotonic()
+        if now - _last_scene_state_log_time >= 5.0:
+            _last_scene_state_log_time = now
+            snapshot = SERVICE.snapshot()
+            LOGGER.info(
+                "Scene state: mode=%s mappings=%d pending=%d",
+                snapshot.mode.value,
+                len(snapshot.mappings),
+                len(SERVICE._pending_samples),
+            )
 
         applied_sample_count = 0
         for sample in SERVICE.drain_pending_samples(limit=256):
@@ -2182,6 +2240,23 @@ MOTIONSTAGE_PT_video = _make_subpanel(
     default_closed=True, bl_category="MotionStage",
 )
 
+
+def _draw_details(
+    layout: bpy.types.UILayout,
+    _context: bpy.types.Context,
+    _settings: MotionStageAddonState,
+    _snapshot: ServiceSnapshot,
+) -> None:
+    col = layout.column(align=True)
+    col.label(text=f"Build: {_ADDON_HASH}")
+
+
+MOTIONSTAGE_PT_details = _make_subpanel(
+    "MOTIONSTAGE_PT_details", "Details",
+    "MOTIONSTAGE_PT_panel", "VIEW_3D", "UI", _draw_details,
+    default_closed=True, bl_category="MotionStage",
+)
+
 # ---------------------------------------------------------------------------
 # Sub-panel definitions (Properties > Scene)
 # ---------------------------------------------------------------------------
@@ -2219,6 +2294,11 @@ MOTIONSTAGE_PT_settings_scene = _make_subpanel(
 MOTIONSTAGE_PT_video_scene = _make_subpanel(
     "MOTIONSTAGE_PT_video_scene", "Video Streaming",
     "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_video,
+    default_closed=True, bl_context="scene",
+)
+MOTIONSTAGE_PT_details_scene = _make_subpanel(
+    "MOTIONSTAGE_PT_details_scene", "Details",
+    "MOTIONSTAGE_PT_scene_panel", "PROPERTIES", "WINDOW", _draw_details,
     default_closed=True, bl_context="scene",
 )
 
@@ -2262,6 +2342,7 @@ _CLASSES = [
     MOTIONSTAGE_PT_runs,
     MOTIONSTAGE_PT_settings,
     MOTIONSTAGE_PT_video,
+    MOTIONSTAGE_PT_details,
     # Properties > Scene sub-panels.
     MOTIONSTAGE_PT_status_scene,
     MOTIONSTAGE_PT_mode_scene,
@@ -2270,6 +2351,7 @@ _CLASSES = [
     MOTIONSTAGE_PT_runs_scene,
     MOTIONSTAGE_PT_settings_scene,
     MOTIONSTAGE_PT_video_scene,
+    MOTIONSTAGE_PT_details_scene,
 ]
 
 
