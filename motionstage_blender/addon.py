@@ -26,7 +26,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from .delegate import MotionStageDelegate
 from .models import RunMode, parse_component_mask
-from .service import MotionStageService, ServiceSnapshot
+from .service import DefaultMappingTarget, MotionStageService, ServiceSnapshot
 
 
 SERVICE = MotionStageService()
@@ -1555,6 +1555,66 @@ class MOTIONSTAGE_OT_mapping_add_all_scene_objects(Operator):
         return {"FINISHED"}
 
 
+class MOTIONSTAGE_OT_add_default_mappings(Operator):
+    bl_idname = "motionstage.add_default_mappings"
+    bl_label = "Add Default Mappings"
+    bl_description = (
+        "Auto-create the standard MotionStage mappings (e.g. position + "
+        "rotation) for the selected object(s) based on their type"
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = _state(context)
+        _reconcile_source_selection(settings)
+
+        objects = list(context.selected_objects)
+        active = context.active_object
+        if not objects and active is not None:
+            objects = [active]
+        if not objects:
+            self.report({"ERROR"}, "Select an object to map")
+            return {"CANCELLED"}
+
+        client_id = _selected_source_device(settings)
+
+        total_created = 0
+        total_skipped = 0
+        total_unresolved = 0
+        last_error: str | None = None
+        for obj in objects:
+            object_id = _ensure_uuid_property(obj, _OBJECT_ID_PROP)
+            targets = [DefaultMappingTarget(object_id=object_id, object_name=obj.name)]
+            try:
+                result = SERVICE.create_default_mappings(
+                    targets=targets,
+                    object_type=obj.type,
+                    client_id=client_id,
+                )
+            except Exception as err:
+                self.report({"ERROR"}, str(err))
+                return {"CANCELLED"}
+            total_created += len(result.created)
+            total_skipped += len(result.skipped_existing)
+            total_unresolved += len(result.unresolved)
+            if result.resolution_error:
+                last_error = result.resolution_error
+
+        _sync_mappings(settings)
+
+        if total_created == 0 and last_error is not None:
+            self.report({"WARNING"}, last_error)
+            return {"CANCELLED"}
+
+        message = f"Created {total_created} default mapping(s)"
+        if total_skipped:
+            message += f"; {total_skipped} already existed"
+        if total_unresolved:
+            message += f"; {total_unresolved} had no matching source"
+        report_level = {"WARNING"} if total_unresolved else {"INFO"}
+        self.report(report_level, message)
+        return {"FINISHED"}
+
+
 class MOTIONSTAGE_OT_mapping_assign_source(Operator):
     bl_idname = "motionstage.mapping_assign_source"
     bl_label = "Assign Source"
@@ -2081,6 +2141,14 @@ def _draw_mappings(
         layout.prop(settings, "mapping_target_attribute_manual")
     layout.prop(settings, "mapping_component_mask")
 
+    default_row = layout.row(align=True)
+    default_row.enabled = _snapshot.is_connected
+    default_row.operator(
+        "motionstage.add_default_mappings",
+        text="Add Default Mappings (Selected)",
+        icon="PRESET",
+    )
+
     action_row = layout.row(align=True)
     action_row.operator("motionstage.mapping_add", icon="ADD")
     action_row.operator("motionstage.mapping_add_all_scene_objects", icon="DUPLICATE")
@@ -2373,6 +2441,7 @@ _CLASSES = [
     MOTIONSTAGE_OT_record_stop,
     MOTIONSTAGE_OT_mapping_add,
     MOTIONSTAGE_OT_mapping_add_all_scene_objects,
+    MOTIONSTAGE_OT_add_default_mappings,
     MOTIONSTAGE_OT_mapping_assign_source,
     MOTIONSTAGE_OT_mapping_clear_source,
     MOTIONSTAGE_OT_refresh_sources,

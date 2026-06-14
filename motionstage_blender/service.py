@@ -48,6 +48,48 @@ VIDEO_STATUS_STREAMING = "streaming"
 VIDEO_STREAM_ACTIVITY_WINDOW_NS = 2_000_000_000
 
 
+# Default MotionStage target attributes to auto-create per Blender object type.
+# Keyed by `bpy.types.Object.type`. Add new object types here as they gain
+# sensible defaults; the lookup falls back to DEFAULT_MAPPING_ATTRIBUTES for
+# any type not listed explicitly.
+DEFAULT_MAPPING_ATTRIBUTES: tuple[str, ...] = ("position", "rotation_quaternion")
+DEFAULT_MAPPINGS_BY_OBJECT_TYPE: dict[str, tuple[str, ...]] = {
+    "CAMERA": ("position", "rotation_quaternion"),
+}
+
+# Keywords used to match a Blender target attribute to a device-advertised
+# source output (matched against the output's tail, e.g. "motion.position").
+# Devices advertise `motion.position` (vec3f) and `motion.rotation` (quatf).
+_DEFAULT_SOURCE_OUTPUT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "position": ("position",),
+    "rotation_quaternion": ("rotation", "quaternion", "quat"),
+    "rotation_euler": ("rotation", "euler"),
+    "scale": ("scale",),
+}
+
+
+@dataclass
+class DefaultMappingTarget:
+    """A single (object) target for which default mappings should be created."""
+
+    object_id: str
+    object_name: str
+
+
+@dataclass
+class DefaultMappingResult:
+    """Structured outcome of create_default_mappings, for the operator to report."""
+
+    created: list[MappingDefinition]
+    skipped_existing: list[str]
+    unresolved: list[str]
+    resolution_error: str | None = None
+
+    @property
+    def any_created(self) -> bool:
+        return bool(self.created)
+
+
 class MotionStageService:
     def __init__(
         self,
@@ -365,6 +407,120 @@ class MotionStageService:
             updated_mapping.target_attribute,
         )
         return updated_mapping
+
+    def default_mappings_for_object_type(self, object_type: str) -> tuple[str, ...]:
+        """Return the default target attributes to map for a Blender object type.
+
+        Falls back to a generic position + rotation default for object types that
+        do not have an explicit entry in DEFAULT_MAPPINGS_BY_OBJECT_TYPE.
+        """
+        normalized = str(object_type or "").strip().upper()
+        return DEFAULT_MAPPINGS_BY_OBJECT_TYPE.get(normalized, DEFAULT_MAPPING_ATTRIBUTES)
+
+    def create_default_mappings(
+        self,
+        targets: list[DefaultMappingTarget],
+        object_type: str,
+        client_id: str | None = None,
+    ) -> DefaultMappingResult:
+        """Create the standard set of mappings for one or more objects of a type.
+
+        Source resolution: if `client_id` is provided it is used directly;
+        otherwise, if exactly one connected client advertises any outputs, that
+        client is used. Each target attribute is wired to the advertising
+        client's output whose name matches the attribute kind (e.g. `position`
+        -> `<client>.motion.position`, `rotation_quaternion` ->
+        `<client>.motion.rotation`). Existing mappings for the same
+        (object, attribute) are skipped, never duplicated. If a source cannot be
+        resolved at all, nothing is created and `resolution_error` is set.
+        """
+        self._require_server()
+
+        result = DefaultMappingResult(created=[], skipped_existing=[], unresolved=[])
+
+        resolved_client = self._resolve_default_source_client(client_id)
+        if resolved_client is None:
+            result.resolution_error = (
+                "No source could be resolved. Connect a device and select a client, "
+                "or ensure exactly one device is advertising attributes."
+            )
+            return result
+
+        attributes = self.default_mappings_for_object_type(object_type)
+        client_outputs = set(self._client_source_outputs.get(resolved_client) or ())
+        existing_targets = {
+            (mapping.target_object_id, mapping.target_attribute)
+            for mapping in self.mappings.values()
+        }
+
+        for target in targets:
+            for target_attribute in attributes:
+                key = (target.object_id, target_attribute)
+                if key in existing_targets:
+                    result.skipped_existing.append(
+                        f"{target.object_name}.{target_attribute}"
+                    )
+                    continue
+
+                source_output = self._match_default_source_output(
+                    target_attribute,
+                    client_outputs,
+                )
+                if not source_output:
+                    result.unresolved.append(f"{target.object_name}.{target_attribute}")
+                    continue
+
+                mapping = self.add_mapping(
+                    source_output=source_output,
+                    source_device=resolved_client,
+                    target_object_id=target.object_id,
+                    target_object_name=target.object_name,
+                    target_attribute=target_attribute,
+                    component_mask=(),
+                )
+                result.created.append(mapping)
+                existing_targets.add(key)
+
+        if not result.created and not result.skipped_existing and result.unresolved:
+            result.resolution_error = (
+                "Connected device does not advertise outputs for the default "
+                "attributes; no mappings were created."
+            )
+
+        return result
+
+    def _resolve_default_source_client(self, client_id: str | None) -> str | None:
+        normalized = self._normalize_source_device(client_id)
+        if normalized:
+            if normalized in self._client_names:
+                return normalized
+            return None
+
+        # Auto-resolve to the sole client that advertises at least one output.
+        advertising = [
+            cid
+            for cid, outputs in self._client_source_outputs.items()
+            if outputs
+        ]
+        if len(advertising) == 1:
+            return advertising[0]
+        return None
+
+    def _match_default_source_output(
+        self,
+        target_attribute: str,
+        client_outputs: set[str],
+    ) -> str:
+        keywords = _DEFAULT_SOURCE_OUTPUT_KEYWORDS.get(target_attribute)
+        if not keywords:
+            return ""
+        # Deterministic: sort so a multi-match never flaps between runs.
+        for source_output in sorted(client_outputs):
+            tail = source_output.partition(".")[2] or source_output
+            tail_lower = tail.lower()
+            if any(keyword in tail_lower for keyword in keywords):
+                return source_output
+        return ""
 
     def capture_event(self, kind: str, payload: Any) -> None:
         self._event_log.append(

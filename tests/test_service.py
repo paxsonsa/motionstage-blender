@@ -7,7 +7,11 @@ from uuid import UUID
 
 from motionstage_blender.delegate import MotionStageDelegate
 from motionstage_blender.models import RunMode
-from motionstage_blender.service import MotionStageService, build_keyframe_plan
+from motionstage_blender.service import (
+    DefaultMappingTarget,
+    MotionStageService,
+    build_keyframe_plan,
+)
 
 
 class FakeRecording:
@@ -532,6 +536,159 @@ def test_unassigned_mapping_can_be_bound_and_unbound_later(tmp_path: Path):
     assert cleared.source_device is None
     assert cleared.remote_mapping_id is None
     assert service.server.removed_ids
+
+
+def _service_with_advertising_device(
+    tmp_path: Path,
+    sessions: list[dict[str, object]],
+) -> MotionStageService:
+    service = _service(tmp_path)
+    service.server._sessions = sessions
+    service.refresh_sources_from_server()
+    return service
+
+
+_CAMERA_TARGET = DefaultMappingTarget(
+    object_id="00000000-0000-0000-0000-0000000000aa",
+    object_name="Camera",
+)
+
+
+def test_default_mappings_registry_returns_camera_attributes():
+    service = MotionStageService(server_factory=lambda **kwargs: FakeServer(**kwargs))
+    assert service.default_mappings_for_object_type("CAMERA") == (
+        "position",
+        "rotation_quaternion",
+    )
+    # Case-insensitive lookup.
+    assert service.default_mappings_for_object_type("camera") == (
+        "position",
+        "rotation_quaternion",
+    )
+    # Unknown types fall back to a sensible generic default.
+    assert service.default_mappings_for_object_type("EMPTY") == (
+        "position",
+        "rotation_quaternion",
+    )
+
+
+def test_create_default_mappings_wires_position_and_rotation(tmp_path: Path):
+    service = _service_with_advertising_device(
+        tmp_path,
+        [
+            {
+                "device_id": "ipad-9",
+                "device_name": "iPad 9",
+                "advertised_attributes": ["motion.position", "motion.rotation"],
+                "state": "Active",
+            }
+        ],
+    )
+
+    result = service.create_default_mappings(
+        targets=[_CAMERA_TARGET],
+        object_type="CAMERA",
+    )
+
+    assert result.resolution_error is None
+    created = {mapping.target_attribute: mapping for mapping in result.created}
+    assert set(created) == {"position", "rotation_quaternion"}
+    assert created["position"].source_output == "ipad-9.motion.position"
+    assert created["rotation_quaternion"].source_output == "ipad-9.motion.rotation"
+    for mapping in result.created:
+        assert mapping.source_device == "ipad-9"
+        assert mapping.remote_mapping_id is not None
+        assert mapping.mapping_id in service.mappings
+
+
+def test_create_default_mappings_reports_when_no_source_resolvable(tmp_path: Path):
+    # No devices advertising at all.
+    service = _service(tmp_path)
+
+    result = service.create_default_mappings(
+        targets=[_CAMERA_TARGET],
+        object_type="CAMERA",
+    )
+
+    assert result.created == []
+    assert result.resolution_error is not None
+    assert service.mappings == {}
+    assert service.server.created_requests == []
+
+
+def test_create_default_mappings_bails_when_multiple_devices_and_no_selection(tmp_path: Path):
+    service = _service_with_advertising_device(
+        tmp_path,
+        [
+            {
+                "device_id": "ipad-9",
+                "device_name": "iPad 9",
+                "advertised_attributes": ["motion.position", "motion.rotation"],
+                "state": "Active",
+            },
+            {
+                "device_id": "ipad-10",
+                "device_name": "iPad 10",
+                "advertised_attributes": ["motion.position", "motion.rotation"],
+                "state": "Active",
+            },
+        ],
+    )
+
+    # Ambiguous: two advertising devices and no client selected -> bail cleanly.
+    result = service.create_default_mappings(
+        targets=[_CAMERA_TARGET],
+        object_type="CAMERA",
+    )
+    assert result.created == []
+    assert result.resolution_error is not None
+    assert service.mappings == {}
+
+    # Selecting a client disambiguates.
+    selected = service.create_default_mappings(
+        targets=[_CAMERA_TARGET],
+        object_type="CAMERA",
+        client_id="ipad-10",
+    )
+    assert selected.resolution_error is None
+    assert {m.source_device for m in selected.created} == {"ipad-10"}
+
+
+def test_create_default_mappings_does_not_duplicate_existing(tmp_path: Path):
+    service = _service_with_advertising_device(
+        tmp_path,
+        [
+            {
+                "device_id": "ipad-9",
+                "device_name": "iPad 9",
+                "advertised_attributes": ["motion.position", "motion.rotation"],
+                "state": "Active",
+            }
+        ],
+    )
+
+    # Pre-existing position mapping for the same object (even via the manual flow).
+    service.add_mapping(
+        source_output="motion.position",
+        source_device="ipad-9",
+        target_object_id=_CAMERA_TARGET.object_id,
+        target_object_name=_CAMERA_TARGET.object_name,
+        target_attribute="position",
+        component_mask=(),
+    )
+
+    result = service.create_default_mappings(
+        targets=[_CAMERA_TARGET],
+        object_type="CAMERA",
+    )
+
+    # position is skipped (already exists); only rotation_quaternion is created.
+    assert [m.target_attribute for m in result.created] == ["rotation_quaternion"]
+    assert "Camera.position" in result.skipped_existing
+    position_mappings = [
+        m for m in service.mappings.values() if m.target_attribute == "position"
+    ]
+    assert len(position_mappings) == 1
 
 
 @dataclass
