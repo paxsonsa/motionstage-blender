@@ -462,15 +462,22 @@ class MotionStageService:
         return captured
 
     def client_items(self) -> list[tuple[str, str, str]]:
-        items: list[tuple[str, str, str]] = []
-        for client_id in sorted(self._client_names):
-            name = self._client_names[client_id]
-            items.append((client_id, name, f"Advertised client {name}"))
-        return items
+        # The SDK event-pump thread may mutate _client_names concurrently, so
+        # snapshot it atomically (dict(...) is a single GIL-held copy) before
+        # iterating. Iterating the live dict risks a KeyError between sorted()
+        # and the lookup, or "dictionary changed size during iteration",
+        # leaking out of Blender's enum callbacks. See state-sync stability work.
+        names = dict(self._client_names)
+        return [
+            (client_id, names[client_id], f"Advertised client {names[client_id]}")
+            for client_id in sorted(names)
+        ]
 
     def source_output_items(self, client_id: str | None = None) -> list[tuple[str, str, str]]:
         if client_id:
-            outputs = set(self._client_source_outputs.get(client_id, set()))
+            # Atomic dict snapshot, then atomic set copy of the entry.
+            by_client = dict(self._client_source_outputs)
+            outputs = set(by_client.get(client_id) or ())
         else:
             outputs = set(self._source_outputs)
 

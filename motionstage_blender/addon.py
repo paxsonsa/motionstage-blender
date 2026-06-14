@@ -101,7 +101,13 @@ def _raw_enum_value(settings: PropertyGroup, key: str, default: str = "") -> str
 
 
 def _client_enum_items(_self: PropertyGroup, _context: bpy.types.Context):
-    clients = SERVICE.client_items()
+    # Enum-item callbacks must never raise: an exception here propagates into
+    # Blender's C UI code and destabilizes the viewport. Guard defensively.
+    try:
+        clients = SERVICE.client_items()
+    except Exception:
+        LOGGER.exception("client enum items failed; returning empty list")
+        clients = []
     if not clients:
         items = [("__none__", "No Clients Advertised", "No connected clients have advertised attributes yet")]
     else:
@@ -111,11 +117,15 @@ def _client_enum_items(_self: PropertyGroup, _context: bpy.types.Context):
 
 def _source_output_enum_items(self: PropertyGroup, _context: bpy.types.Context):
     selected_client = _raw_enum_value(self, "mapping_source_client", "__all__")
-    client_ids = {client_id for client_id, _name, _desc in SERVICE.client_items()}
-    if selected_client not in {"", "__all__", "__none__"} and selected_client not in client_ids:
-        selected_client = "__all__" if client_ids else "__none__"
-    client_id = None if selected_client in {"", "__all__", "__none__"} else selected_client
-    outputs = SERVICE.source_output_items(client_id=client_id)
+    try:
+        client_ids = {client_id for client_id, _name, _desc in SERVICE.client_items()}
+        if selected_client not in {"", "__all__", "__none__"} and selected_client not in client_ids:
+            selected_client = "__all__" if client_ids else "__none__"
+        client_id = None if selected_client in {"", "__all__", "__none__"} else selected_client
+        outputs = SERVICE.source_output_items(client_id=client_id)
+    except Exception:
+        LOGGER.exception("source-output enum items failed; returning empty list")
+        outputs = []
     if not outputs:
         items = [("__none__", "No Advertised Attributes", "Switch Source Mode to Manual")]
     else:
@@ -1793,26 +1803,64 @@ class MOTIONSTAGE_OT_toggle_video_streaming(Operator):
 _video_draw_handle = None
 _video_frame_interval_ns: int = 0
 _video_last_frame_ns: int = 0
+_video_consecutive_failures: int = 0
+_VIDEO_MAX_CONSECUTIVE_FAILURES = 10
+
+
+def _deferred_stop_video_streaming() -> None:
+    """Tear streaming down from a timer, never from inside the draw handler.
+
+    Freeing GPU resources / removing the draw handler from within the draw
+    callback itself is unsafe; defer it to the next main-loop tick.
+    """
+    try:
+        _stop_video_streaming()
+    except Exception:
+        LOGGER.exception("Deferred video streaming teardown failed")
+    return None
 
 
 def _video_draw_callback() -> None:
     """Draw handler that captures and pushes video frames at the configured fps."""
-    global _video_last_frame_ns
+    global _video_last_frame_ns, _video_consecutive_failures
 
     if not SERVICE.video_streaming:
         return
 
-    now = __import__("time").time_ns()
+    now = time.time_ns()
     if _video_frame_interval_ns > 0 and (now - _video_last_frame_ns) < _video_frame_interval_ns:
         return
     _video_last_frame_ns = now
 
-    context = bpy.context
-    SERVICE.push_captured_frame(context)
+    # An exception must never escape a POST_PIXEL draw handler — it corrupts
+    # Blender's draw state. Capture/encode/push errors are contained here, and
+    # streaming self-disables (via a deferred timer) after repeated failures
+    # rather than spamming a broken viewport forever.
+    try:
+        SERVICE.push_captured_frame(bpy.context)
+    except Exception:
+        _video_consecutive_failures += 1
+        LOGGER.exception(
+            "Video frame capture/push failed (%d/%d consecutive)",
+            _video_consecutive_failures,
+            _VIDEO_MAX_CONSECUTIVE_FAILURES,
+        )
+        if _video_consecutive_failures >= _VIDEO_MAX_CONSECUTIVE_FAILURES and not bpy.app.timers.is_registered(
+            _deferred_stop_video_streaming
+        ):
+            LOGGER.error(
+                "Disabling video streaming after %d consecutive capture failures",
+                _video_consecutive_failures,
+            )
+            bpy.app.timers.register(_deferred_stop_video_streaming)
+        return
+
+    _video_consecutive_failures = 0
 
 
 def _start_video_draw_handler(context: bpy.types.Context) -> None:
     global _video_draw_handle, _video_frame_interval_ns, _video_last_frame_ns
+    global _video_consecutive_failures
 
     if _video_draw_handle is not None:
         return
@@ -1820,6 +1868,7 @@ def _start_video_draw_handler(context: bpy.types.Context) -> None:
     fps = SERVICE._video_fps or 24
     _video_frame_interval_ns = int(1_000_000_000 / fps)
     _video_last_frame_ns = 0
+    _video_consecutive_failures = 0
 
     _video_draw_handle = bpy.types.SpaceView3D.draw_handler_add(
         _video_draw_callback, (), "WINDOW", "POST_PIXEL"
@@ -1830,11 +1879,14 @@ def _start_video_draw_handler(context: bpy.types.Context) -> None:
 def _stop_video_streaming() -> None:
     global _video_draw_handle
 
-    SERVICE.stop_video_streaming()
+    # Remove the draw handler FIRST so no further redraw can fire capture, then
+    # free GPU resources. Both run on the main thread, so this ordering makes
+    # the no-use-after-free guarantee self-evident.
     if _video_draw_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_video_draw_handle, "WINDOW")
         _video_draw_handle = None
         LOGGER.info("Video draw handler removed")
+    SERVICE.stop_video_streaming()
 
 
 class MOTIONSTAGE_UL_mappings(UIList):
