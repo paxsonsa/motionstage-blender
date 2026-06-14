@@ -281,13 +281,14 @@ def _apply_live_position_camera_relative(
     anchor_position = mathutils.Vector(calibration.anchor_position)
     baseline_quat = _quat_from_wxyz_tuple(calibration.baseline_quat_wxyz)
 
-    # delta = device displacement since the anchor (in the iOS-converted axes).
-    # baseline_quat rotates that displacement into the object's rest orientation,
-    # the same composition the live-rotation path uses, so "forward" tracks the
-    # object's facing. (If the live test shows the axis is off, this single
-    # rotation is the line to adjust.)
+    # delta = device displacement since the anchor, in the iOS-converted axes
+    # (X=right, Y=forward, Z=up). Re-express it in the object's local axes
+    # (Blender camera: X=right, Y=up, -Z=forward) before rotating into world by
+    # baseline_quat. That re-express is a fixed Rx(-90deg): (x, y, z) -> (x, z, -y).
+    # Empirically confirmed live: without it, forward/back swapped with up/down.
     delta = incoming - anchor_position
-    applied = baseline_location + (baseline_quat @ delta)
+    local_delta = mathutils.Vector((delta.x, delta.z, -delta.y))
+    applied = baseline_location + (baseline_quat @ local_delta)
 
     obj.location[0] = applied.x
     obj.location[1] = applied.y
