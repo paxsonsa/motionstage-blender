@@ -134,6 +134,9 @@ class MotionStageService:
         self._video_source_object_name: str | None = None
         self._last_video_push_ns: int | None = None
 
+        # Companion UI (browser-served operator surface) state
+        self._companion_ui_port: int | None = None
+
     def attach_delegate(self, delegate: Any) -> None:
         self.delegate = delegate
         if self.server is not None:
@@ -205,7 +208,29 @@ class MotionStageService:
         self._last_metrics = None
         self._source_catalog_dirty = True
         self._seen_attribute_batches = False
+        self._companion_ui_port = None
         LOGGER.info("MotionStage service stopped")
+
+    def start_companion_ui(self) -> int:
+        """Start the browser-served companion UI (idempotent) and return its port.
+
+        The companion UI is a DCC-agnostic operator surface served directly from
+        the embedded runtime over an ephemeral localhost port. Lazily started on
+        first request so users who never open it pay no cost.
+        """
+        self._require_server()
+        if self._companion_ui_port is not None:
+            return self._companion_ui_port
+        port = int(self.server.start_companion_ui())
+        self._companion_ui_port = port
+        LOGGER.info("Companion UI started on port %d", port)
+        return port
+
+    def companion_ui_url(self) -> str:
+        """The token-bearing URL to open the companion UI in a browser."""
+        self._require_server()
+        self.start_companion_ui()
+        return str(self.server.companion_ui_url())
 
     def sync_scene(self, scene_spec: dict[str, Any]) -> str:
         self._require_server()

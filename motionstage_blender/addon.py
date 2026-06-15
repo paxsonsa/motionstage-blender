@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import time
+import webbrowser
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -1352,6 +1353,25 @@ class MOTIONSTAGE_OT_resync_scene(Operator):
         return {"FINISHED"}
 
 
+class MOTIONSTAGE_OT_open_companion_ui(Operator):
+    bl_idname = "motionstage.open_companion_ui"
+    bl_label = "Open UI"
+    bl_description = "Open the browser-served operator UI for this runtime"
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if SERVICE.server is None:
+            self.report({"ERROR"}, "Runtime is not connected")
+            return {"CANCELLED"}
+        try:
+            url = SERVICE.companion_ui_url()
+            webbrowser.open(url)
+        except Exception as err:
+            self.report({"ERROR"}, f"Failed to open UI: {err}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Opened UI in browser")
+        return {"FINISHED"}
+
+
 class MOTIONSTAGE_OT_reset_scene_baseline(Operator):
     bl_idname = "motionstage.reset_scene_baseline"
     bl_label = "Reset Scene Baseline"
@@ -2189,6 +2209,10 @@ def _draw_status(
     col.label(text=f"Loaded Run: {snapshot.loaded_run_name or 'none'}")
     col.label(text=f"Clients: {len(SERVICE.client_items())}")
     col.label(text=f"Attributes: {len(SERVICE.source_output_items())}")
+    col.separator()
+    ui_row = col.row(align=True)
+    ui_row.enabled = snapshot.is_connected
+    ui_row.operator("motionstage.open_companion_ui", icon="WORLD")
 
 
 def _draw_mode_and_recording(
@@ -2553,6 +2577,7 @@ _CLASSES = [
     MOTIONSTAGE_OT_connect,
     MOTIONSTAGE_OT_disconnect,
     MOTIONSTAGE_OT_resync_scene,
+    MOTIONSTAGE_OT_open_companion_ui,
     MOTIONSTAGE_OT_reset_scene_baseline,
     MOTIONSTAGE_OT_commit_scene_baseline,
     MOTIONSTAGE_OT_commit_object_baseline,
