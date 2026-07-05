@@ -221,6 +221,14 @@ class MotionStageService:
         self._require_server()
         if self._companion_ui_port is not None:
             return self._companion_ui_port
+        # Dev convenience: if the source UI build is present (sibling cinemotion repo),
+        # serve it from disk so UI changes show on a browser refresh with no wheel
+        # rebuild. Harmless in shipped installs where the path doesn't exist.
+        if "MOTIONSTAGE_UI_DIR" not in os.environ:
+            dev_dist = Path(__file__).resolve().parents[2] / "cinemotion" / "crates" / "motionstage-server" / "ui" / "dist"
+            if dev_dist.is_dir():
+                os.environ["MOTIONSTAGE_UI_DIR"] = str(dev_dist)
+                LOGGER.info("Dev UI dir: %s", dev_dist)
         port = int(self.server.start_companion_ui())
         self._companion_ui_port = port
         LOGGER.info("Companion UI started on port %d", port)
@@ -799,6 +807,20 @@ class MotionStageService:
     def clear_samples(self) -> None:
         self.samples.clear()
         self._pending_samples.clear()
+
+    def drain_host_requests(self) -> list[dict[str, Any]]:
+        """Pull DCC-side actions the companion UI requested (resync, video, bake).
+
+        These are executed by the addon on Blender's main thread — the runtime can
+        only enqueue them. Returns [] when no server is running.
+        """
+        if self.server is None:
+            return []
+        try:
+            return list(self.server.drain_host_requests())
+        except Exception:
+            LOGGER.exception("Failed to drain host requests")
+            return []
 
     def build_run(self, name: str, metadata: dict[str, Any] | None = None) -> MotionStageRun:
         return MotionStageRun(

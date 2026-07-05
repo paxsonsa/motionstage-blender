@@ -730,6 +730,15 @@ def _build_object_attribute_specs(target_object: bpy.types.Object) -> list[dict[
         target_object.rotation_mode = original_rotation_mode
     attributes.append({"name": "scale", "type": "vec3f", "value": list(target_object.scale)})
 
+    # Camera data channels so focal length / aperture / focus distance are mappable.
+    if target_object.type == "CAMERA" and target_object.data is not None:
+        cam = target_object.data
+        attributes.append({"name": "focal_length", "type": "float32", "value": float(cam.lens)})
+        dof = getattr(cam, "dof", None)
+        if dof is not None:
+            attributes.append({"name": "aperture", "type": "float32", "value": float(dof.aperture_fstop)})
+            attributes.append({"name": "focus_distance", "type": "float32", "value": float(dof.focus_distance)})
+
     for key in _custom_property_keys(target_object):
         parsed = _extract_attribute_value_and_type(target_object.get(key))
         if parsed is None:
@@ -1087,6 +1096,22 @@ def _apply_sample_to_scene(
         if frame is not None:
             obj.keyframe_insert(data_path=attribute_name, frame=frame)
         return True
+    elif attribute_name in {"focal_length", "aperture", "focus_distance"} and obj.type == "CAMERA" and obj.data is not None:
+        scalar = float(value[0] if isinstance(value, (list, tuple)) else value)
+        cam = obj.data
+        if attribute_name == "focal_length":
+            cam.lens = scalar
+            if frame is not None:
+                cam.keyframe_insert(data_path="lens", frame=frame)
+        else:
+            dof = getattr(cam, "dof", None)
+            if dof is None:
+                return False
+            data_path = "aperture_fstop" if attribute_name == "aperture" else "focus_distance"
+            setattr(dof, data_path, scalar)
+            if frame is not None:
+                dof.keyframe_insert(data_path=data_path, frame=frame)
+        return True
     elif attribute_name.startswith("custom:"):
         key = attribute_name[len("custom:"):].strip()
         if not key:
@@ -1123,6 +1148,125 @@ def _apply_loaded_run_keyframes(settings: MotionStageAddonState) -> int:
     return applied
 
 
+_last_host_selection: tuple[str, ...] = ()
+_last_selection_push_time: float = 0.0
+
+
+def _push_host_selection() -> None:
+    """Push Blender's selected object names to the runtime so the UI can highlight
+    what's selected in the DCC. Throttled and change-gated."""
+    if SERVICE.server is None:
+        return
+    try:
+        sel = tuple(o.name for o in bpy.context.selected_objects)
+    except Exception:
+        return
+    global _last_host_selection
+    if sel == _last_host_selection:
+        return
+    _last_host_selection = sel
+    try:
+        SERVICE.server.set_host_selection(list(sel))
+    except Exception:
+        LOGGER.exception("set_host_selection failed")
+
+
+def _drain_host_requests() -> None:
+    """Execute companion-UI-requested DCC actions on Blender's main thread.
+
+    The companion UI is DCC-agnostic and cannot touch bpy; it enqueues a request
+    in the runtime, and the addon (the DccAdapter) performs it here.
+    """
+    requests = SERVICE.drain_host_requests()
+    if not requests:
+        return
+    context = bpy.context
+    settings = _state_or_none(context)
+    for req in requests:
+        kind = req.get("kind")
+        try:
+            if kind == "resync_scene":
+                if settings is not None:
+                    scene_id = _sync_runtime_scene_from_dcc(context, settings)
+                    LOGGER.info("Companion UI requested resync: scene_id=%s", scene_id)
+            elif kind == "start_video":
+                _host_start_video(context, settings, req)
+            elif kind == "stop_video":
+                if SERVICE.video_streaming:
+                    _stop_video_streaming()
+                    LOGGER.info("Companion UI requested video stop")
+            elif kind == "bake_take":
+                _bake_take_to_timeline(
+                    context,
+                    str(req.get("take_id", "")),
+                    int(req.get("fps", 24)),
+                    int(req.get("start_frame", 1)),
+                )
+            else:
+                LOGGER.warning("Unknown host request kind: %s", kind)
+        except Exception:
+            LOGGER.exception("Host request failed: %s", kind)
+
+
+def _host_start_video(context: bpy.types.Context, settings: Any, req: dict[str, Any]) -> None:
+    if SERVICE.video_streaming:
+        return
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        LOGGER.warning("Cannot start video: no active scene")
+        return
+    requested_source = (req.get("source") or "").strip() or "__active__"
+    source_camera = _resolve_video_source_camera(scene, requested_source)
+    if source_camera is None:
+        LOGGER.warning("Cannot start video: no source camera available")
+        return
+    width = int(req.get("width") or 0) or _effective_stream_dimensions(scene)[0]
+    height = int(req.get("height") or 0) or _effective_stream_dimensions(scene)[1]
+    fps = int(req.get("fps") or 0) or _effective_stream_fps(scene)
+    SERVICE.start_video_streaming(width, height, fps, source_object_name=source_camera.name)
+    _start_video_draw_handler(context)
+    LOGGER.info(
+        "Companion UI started video from '%s': %dx%d @ %dfps",
+        source_camera.name,
+        width,
+        height,
+        fps,
+    )
+
+
+def _bake_take_to_timeline(
+    context: bpy.types.Context,
+    take_id: str,
+    fps: int,
+    start_frame: int,
+) -> int:
+    """Bake a recorded runtime take onto the Blender timeline as keyframes."""
+    if SERVICE.server is None or not take_id:
+        return 0
+    sampling_mode = f"fixed:{fps}" if fps > 0 else "captured"
+    cursor = SERVICE.server.open_take_bake_cursor(take_id, sampling_mode=sampling_mode)
+    baked_frames = 0
+    try:
+        frame = SERVICE.server.read_take_bake_frame(cursor.cursor_id)
+        while frame is not None:
+            timeline_frame = start_frame + frame.frame_index
+            for attr in frame.attributes:
+                _apply_sample_to_scene(
+                    object_name=attr.object_name or "",
+                    attribute_name=attr.attribute_name,
+                    value=attr.value,
+                    frame=timeline_frame,
+                    object_id=attr.object_id,
+                )
+            baked_frames += 1
+            frame = SERVICE.server.read_take_bake_frame(cursor.cursor_id)
+    finally:
+        SERVICE.server.close_take_bake_cursor(cursor.cursor_id)
+    _update_view_layer()
+    LOGGER.info("Baked take %s: %d frames from frame %d", take_id, baked_frames, start_frame)
+    return baked_frames
+
+
 def _live_update_timer() -> float:
     global _LAST_SOURCE_CATALOG_REVISION, _LAST_LIVE_APPLY_MODE, _last_scene_state_log_time
     global _last_sources_poll_time, _last_runtime_poll_time
@@ -1131,7 +1275,17 @@ def _live_update_timer() -> float:
         if SERVICE.server is None:
             return _TIMER_INTERVAL_IDLE_S
 
+        # Bridge: execute any DCC-side actions the companion UI requested, on this
+        # (main) thread. The runtime can only enqueue these; we own bpy.
+        _drain_host_requests()
+
         now = time.monotonic()
+
+        # Push DCC object selection for UI highlight (throttled, change-gated).
+        global _last_selection_push_time
+        if now - _last_selection_push_time >= 0.2:
+            _last_selection_push_time = now
+            _push_host_selection()
         if now - _last_scene_state_log_time >= 5.0:
             _last_scene_state_log_time = now
             snapshot = SERVICE.snapshot()
@@ -1353,6 +1507,39 @@ class MOTIONSTAGE_OT_resync_scene(Operator):
         return {"FINISHED"}
 
 
+def _open_url_in_browser(url: str) -> bool:
+    """Open a URL in the OS default browser, robustly, from inside Blender.
+
+    Tries the platform opener as a detached subprocess first (most reliable on
+    macOS/Linux when Blender was launched from a shell), then Blender's wm.url_open,
+    then Python webbrowser.
+    """
+    import subprocess
+    import sys
+
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", url])
+            return True
+        if sys.platform.startswith("win"):
+            os.startfile(url)  # type: ignore[attr-defined]
+            return True
+        subprocess.Popen(["xdg-open", url])
+        return True
+    except Exception:
+        LOGGER.exception("platform opener failed; trying wm.url_open")
+    try:
+        bpy.ops.wm.url_open(url=url)
+        return True
+    except Exception:
+        LOGGER.exception("wm.url_open failed; trying webbrowser")
+    try:
+        return bool(webbrowser.open(url, new=2))
+    except Exception:
+        LOGGER.exception("webbrowser.open failed")
+        return False
+
+
 class MOTIONSTAGE_OT_open_companion_ui(Operator):
     bl_idname = "motionstage.open_companion_ui"
     bl_label = "Open UI"
@@ -1364,11 +1551,26 @@ class MOTIONSTAGE_OT_open_companion_ui(Operator):
             return {"CANCELLED"}
         try:
             url = SERVICE.companion_ui_url()
-            webbrowser.open(url)
         except Exception as err:
-            self.report({"ERROR"}, f"Failed to open UI: {err}")
+            self.report({"ERROR"}, f"Failed to start companion UI: {err}")
             return {"CANCELLED"}
-        self.report({"INFO"}, "Opened UI in browser")
+
+        LOGGER.info("MotionStage UI url: %s", url)
+        # Always stash the URL on the clipboard so it can be pasted if auto-launch
+        # is blocked.
+        try:
+            context.window_manager.clipboard = url
+        except Exception:
+            pass
+
+        # Launch the OS browser. Shelling out to the platform opener is the most
+        # reliable path from inside Blender (webbrowser / wm.url_open both go through
+        # Launch Services, which is unreliable when Blender is started from a shell).
+        opened = _open_url_in_browser(url)
+        if opened:
+            self.report({"INFO"}, f"Opened {url}")
+        else:
+            self.report({"WARNING"}, f"Open manually (copied to clipboard): {url}")
         return {"FINISHED"}
 
 
@@ -2181,15 +2383,42 @@ def _draw_main_header(
     settings: MotionStageAddonState,
     snapshot: ServiceSnapshot,
 ) -> None:
+    """Launcher panel. The operator surface (mode, mappings, baseline, recording,
+    takes, settings) now lives in the server-served Companion UI; the addon is the
+    DccAdapter (scene sync + apply + capture) plus this runtime launcher."""
     _log_state_if_changed(settings, "ui_draw")
-    row = layout.row(align=True)
-    row.alert = snapshot.is_connected
-    row.operator(
+
+    col = layout.column(align=True)
+    col.scale_y = 1.3
+    col.operator(
         "motionstage.toggle_runtime",
         text="Stop Runtime" if snapshot.is_connected else "Start Runtime",
         icon="CANCEL" if snapshot.is_connected else "PLAY",
+        depress=snapshot.is_connected,
     )
-    row.operator("motionstage.resync_scene", text="", icon="FILE_REFRESH")
+
+    ui_row = layout.row(align=True)
+    ui_row.scale_y = 1.3
+    ui_row.enabled = snapshot.is_connected
+    ui_row.operator("motionstage.open_companion_ui", text="Open Companion UI", icon="WINDOW")
+
+    box = layout.box()
+    grid = box.column(align=True)
+    status_icon = "LINKED" if snapshot.is_connected else "UNLINKED"
+    grid.label(
+        text=f"Runtime: {'Running' if snapshot.is_connected else 'Stopped'}",
+        icon=status_icon,
+    )
+    if snapshot.is_connected:
+        grid.label(text=f"Endpoint: {snapshot.endpoint or 'n/a'}")
+        grid.label(text=f"Mode: {snapshot.mode.value}")
+        grid.label(text=f"Clients: {len(SERVICE.client_items())}")
+        grid.label(text=f"Mappings: {snapshot.mapping_count}")
+
+    note = layout.column(align=True)
+    note.scale_y = 0.85
+    note.label(text="Controls moved to the Companion UI:", icon="INFO")
+    note.label(text="mode · recording · mappings · baseline · takes")
 
 
 def _draw_status(
@@ -2570,57 +2799,19 @@ MOTIONSTAGE_PT_details_scene = _make_subpanel(
 )
 
 
+# The companion UI (served from the runtime) is now the operator surface. The addon
+# registers only the runtime launcher + the property types + the DccAdapter glue.
+# The mode/mapping/baseline/recording/runs/video operators and their sub-panels are
+# intentionally no longer registered — their classes remain defined as a fallback but
+# are not exposed in Blender's UI. Nothing calls them via bpy.ops.
 _CLASSES = [
-    MotionStageMappingItem,
+    MotionStageMappingItem,  # CollectionProperty item type used by MotionStageAddonState
     MotionStageAddonState,
     MOTIONSTAGE_OT_toggle_runtime,
-    MOTIONSTAGE_OT_connect,
-    MOTIONSTAGE_OT_disconnect,
-    MOTIONSTAGE_OT_resync_scene,
+    MOTIONSTAGE_OT_resync_scene,  # manual fallback; resync is also bridged from the UI
     MOTIONSTAGE_OT_open_companion_ui,
-    MOTIONSTAGE_OT_reset_scene_baseline,
-    MOTIONSTAGE_OT_commit_scene_baseline,
-    MOTIONSTAGE_OT_commit_object_baseline,
-    MOTIONSTAGE_OT_toggle_live,
-    MOTIONSTAGE_OT_set_live,
-    MOTIONSTAGE_OT_set_stopped,
-    MOTIONSTAGE_OT_toggle_recording,
-    MOTIONSTAGE_OT_record_start,
-    MOTIONSTAGE_OT_record_stop,
-    MOTIONSTAGE_OT_mapping_add,
-    MOTIONSTAGE_OT_mapping_add_all_scene_objects,
-    MOTIONSTAGE_OT_add_default_mappings,
-    MOTIONSTAGE_OT_mapping_assign_source,
-    MOTIONSTAGE_OT_mapping_clear_source,
-    MOTIONSTAGE_OT_refresh_sources,
-    MOTIONSTAGE_OT_mapping_remove,
-    MOTIONSTAGE_OT_clear_samples,
-    MOTIONSTAGE_OT_save_run,
-    MOTIONSTAGE_OT_load_run,
-    MOTIONSTAGE_OT_apply_loaded_run,
-    MOTIONSTAGE_OT_toggle_video_streaming,
-    MOTIONSTAGE_UL_mappings,
-    # Parents must be registered before children.
     MOTIONSTAGE_PT_panel,
     MOTIONSTAGE_PT_scene_panel,
-    # VIEW_3D sub-panels (ordered by display position).
-    MOTIONSTAGE_PT_status,
-    MOTIONSTAGE_PT_mode,
-    MOTIONSTAGE_PT_mappings,
-    MOTIONSTAGE_PT_baseline,
-    MOTIONSTAGE_PT_runs,
-    MOTIONSTAGE_PT_settings,
-    MOTIONSTAGE_PT_video,
-    MOTIONSTAGE_PT_details,
-    # Properties > Scene sub-panels.
-    MOTIONSTAGE_PT_status_scene,
-    MOTIONSTAGE_PT_mode_scene,
-    MOTIONSTAGE_PT_mappings_scene,
-    MOTIONSTAGE_PT_baseline_scene,
-    MOTIONSTAGE_PT_runs_scene,
-    MOTIONSTAGE_PT_settings_scene,
-    MOTIONSTAGE_PT_video_scene,
-    MOTIONSTAGE_PT_details_scene,
 ]
 
 
