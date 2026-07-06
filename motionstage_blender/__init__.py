@@ -4,7 +4,7 @@ bl_info = {
     "name": "MotionStage Blender Integration",
     "author": "MotionStage",
     "version": (0, 1, 0),
-    "blender": (4, 0, 0),
+    "blender": (4, 2, 0),
     "location": "View3D > Sidebar > MotionStage",
     "description": "Run MotionStage live/record workflows and manage mappings/runs",
     "warning": "",

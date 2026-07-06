@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -22,12 +21,25 @@ from bpy.props import (
     PointerProperty,
     StringProperty,
 )
-from bpy.types import Operator, Panel, PropertyGroup, UIList
+from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
+from .calibration import (
+    PositionCalibration,
+    RotationCalibration,
+    apply_live_position_camera_relative,
+    apply_live_rotation,
+    quat_wxyz_to_xyzw,
+    quat_xyzw_to_wxyz,
+)
 from .delegate import MotionStageDelegate
 from .models import RunMode, parse_component_mask
-from .service import DefaultMappingTarget, MotionStageService, ServiceSnapshot
+from .service import (
+    DefaultMappingTarget,
+    MotionStageService,
+    ServiceSnapshot,
+    refresh_health_warning,
+)
 
 
 SERVICE = MotionStageService()
@@ -58,7 +70,6 @@ _LAST_LOGGED_STATE_SIGNATURE: str | None = None
 _POSE_LOG_SAMPLE_MOD = 60
 _POSE_LOG_COUNTERS: dict[tuple[str, str], int] = {}
 LOGGER = logging.getLogger("motionstage_blender.addon")
-_LIVE_ROTATION_RECALIBRATE_ANGLE_RAD = 2.2
 _last_diag_log_time: float = 0.0
 _last_scene_state_log_time: float = 0.0
 _LAST_LIVE_APPLY_MODE: RunMode | None = None
@@ -73,24 +84,10 @@ _SCENE_ID_PROP = "motionstage_scene_id"
 _OBJECT_ID_PROP = "motionstage_object_id"
 
 
-@dataclass
-class _LiveRotationCalibration:
-    baseline_wxyz: tuple[float, float, float, float]
-    anchor_wxyz: tuple[float, float, float, float]
-    previous_incoming_wxyz: tuple[float, float, float, float]
-
-
-_LIVE_ROTATION_CALIBRATIONS: dict[tuple[str, str], _LiveRotationCalibration] = {}
-
-
-@dataclass
-class _LivePositionCalibration:
-    baseline_location: tuple[float, float, float]
-    baseline_quat_wxyz: tuple[float, float, float, float]
-    anchor_position: tuple[float, float, float]
-
-
-_LIVE_POSITION_CALIBRATIONS: dict[tuple[str, str], _LivePositionCalibration] = {}
+# Pure calibration state (see calibration.py for the math), keyed by
+# (object uuid, attribute name); lifecycle is owned here (cleared on mode change).
+_LIVE_ROTATION_CALIBRATIONS: dict[tuple[str, str], RotationCalibration] = {}
+_LIVE_POSITION_CALIBRATIONS: dict[tuple[str, str], PositionCalibration] = {}
 
 
 def _raw_enum_value(settings: PropertyGroup, key: str, default: str = "") -> str:
@@ -117,6 +114,27 @@ def _raw_enum_value(settings: PropertyGroup, key: str, default: str = "") -> str
     return resolved_text or default
 
 
+# Blender does NOT copy the strings returned by dynamic EnumProperty items
+# callbacks — it keeps borrowed references into whatever Python objects the
+# callback returned. If those lists are rebuilt on every call, the previous
+# strings can be garbage-collected while Blender still points at them,
+# producing blank/garbage/stale dropdown entries. Each callback therefore
+# stores its current items list here and always returns the retained object,
+# rebuilding it only when the underlying data actually changed.
+_ENUM_ITEMS_CACHE: dict[str, list[tuple[str, str, str]]] = {}
+
+
+def _retained_enum_items(
+    cache_key: str,
+    items: list[tuple[str, str, str]],
+) -> list[tuple[str, str, str]]:
+    cached = _ENUM_ITEMS_CACHE.get(cache_key)
+    if cached == items:
+        return cached
+    _ENUM_ITEMS_CACHE[cache_key] = items
+    return items
+
+
 def _client_enum_items(_self: PropertyGroup, _context: bpy.types.Context):
     # Enum-item callbacks must never raise: an exception here propagates into
     # Blender's C UI code and destabilizes the viewport. Guard defensively.
@@ -129,7 +147,7 @@ def _client_enum_items(_self: PropertyGroup, _context: bpy.types.Context):
         items = [("__none__", "No Clients Advertised", "No connected clients have advertised attributes yet")]
     else:
         items = [("__all__", "All Clients", "Show attributes across all clients"), *clients]
-    return items
+    return _retained_enum_items("client", items)
 
 
 def _source_output_enum_items(self: PropertyGroup, _context: bpy.types.Context):
@@ -147,21 +165,21 @@ def _source_output_enum_items(self: PropertyGroup, _context: bpy.types.Context):
         items = [("__none__", "No Advertised Attributes", "Switch Source Mode to Manual")]
     else:
         items = list(outputs)
-    return items
+    return _retained_enum_items("source_output", items)
 
 
 def _video_source_camera_items(_self: PropertyGroup, context: bpy.types.Context):
     items = [("__active__", "Active Scene Camera", "Use the scene's active camera")]
     scene = getattr(context, "scene", None)
     if scene is None:
-        return items
+        return _retained_enum_items("video_source_camera", items)
 
     cameras = sorted((obj for obj in scene.objects if obj.type == "CAMERA"), key=lambda obj: obj.name)
     for camera in cameras:
         items.append((camera.name, camera.name, f"Use camera '{camera.name}' as stream source"))
     if not cameras:
         items.append(("__none__", "No Cameras In Scene", "Add a camera to stream video"))
-    return items
+    return _retained_enum_items("video_source_camera", items)
 
 
 def _target_attribute_enum_items(self: PropertyGroup, context: bpy.types.Context):
@@ -169,16 +187,16 @@ def _target_attribute_enum_items(self: PropertyGroup, context: bpy.types.Context
 
     scene = getattr(context, "scene", None)
     if scene is None:
-        return items
+        return _retained_enum_items("target_attribute", items)
 
     object_name = getattr(self, "mapping_target_object", "").strip()
     target_object = scene.objects.get(object_name) if object_name else None
     if target_object is None:
-        return items
+        return _retained_enum_items("target_attribute", items)
 
     for key in _custom_property_keys(target_object):
         items.append((f"custom:{key}", f"Custom: {key}", f"Custom property '{key}'"))
-    return items
+    return _retained_enum_items("target_attribute", items)
 
 
 def _custom_property_keys(target_object: bpy.types.Object) -> list[str]:
@@ -194,37 +212,15 @@ def _custom_property_keys(target_object: bpy.types.Object) -> list[str]:
 
 def _quat_blender_wxyz_to_runtime_xyzw(value: Any) -> list[float]:
     # Blender stores quaternions as [w, x, y, z], while MotionStage uses [x, y, z, w].
-    sequence = [float(part) for part in value]
-    return [sequence[1], sequence[2], sequence[3], sequence[0]]
+    return list(quat_wxyz_to_xyzw(value))
 
 
 def _quat_runtime_xyzw_to_blender_wxyz(value: Any) -> list[float]:
-    sequence = [float(part) for part in value]
-    return [sequence[3], sequence[0], sequence[1], sequence[2]]
-
-
-def _quat_dot_wxyz(
-    lhs: tuple[float, float, float, float],
-    rhs: tuple[float, float, float, float],
-) -> float:
-    return (
-        lhs[0] * rhs[0]
-        + lhs[1] * rhs[1]
-        + lhs[2] * rhs[2]
-        + lhs[3] * rhs[3]
-    )
+    return list(quat_xyzw_to_wxyz(value))
 
 
 def _quat_to_wxyz_tuple(quat: mathutils.Quaternion) -> tuple[float, float, float, float]:
     return (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
-
-
-def _quat_from_wxyz_tuple(
-    value: tuple[float, float, float, float],
-) -> mathutils.Quaternion:
-    quat = mathutils.Quaternion(value)
-    quat.normalize()
-    return quat
 
 
 def _rotation_calibration_key(
@@ -254,6 +250,43 @@ def _position_camera_relative_enabled() -> bool:
     return getattr(settings, "position_routing", "WORLD") == "CAMERA_RELATIVE"
 
 
+# Objects whose singular parent matrix has already been logged, so a zero-scale
+# parent warns once instead of spamming every timer tick.
+_SINGULAR_PARENT_LOGGED: set[str] = set()
+
+
+def _world_location_to_object_location(
+    obj: bpy.types.Object,
+    world_location: mathutils.Vector,
+) -> mathutils.Vector | None:
+    """Convert a world-space point to the value obj.location must hold.
+
+    obj.location lives in the parent-relative frame (through
+    matrix_parent_inverse); for unparented objects it IS the world location.
+    Returns None when the parent matrix is singular (e.g. zero-scale parent)
+    and no safe inverse is available — callers must skip that sample instead
+    of letting a ValueError abort the whole timer tick.
+    """
+    parent = obj.parent
+    if parent is None:
+        return world_location
+    matrix = parent.matrix_world @ obj.matrix_parent_inverse
+    inverted_safe = getattr(matrix, "inverted_safe", None)
+    if callable(inverted_safe):
+        return inverted_safe() @ world_location
+    try:
+        return matrix.inverted() @ world_location
+    except ValueError:
+        if obj.name not in _SINGULAR_PARENT_LOGGED:
+            _SINGULAR_PARENT_LOGGED.add(obj.name)
+            LOGGER.warning(
+                "Parent matrix of %s is singular (zero-scale parent?); "
+                "skipping live position samples for it",
+                obj.name,
+            )
+        return None
+
+
 def _apply_live_position_camera_relative(
     obj: bpy.types.Object,
     attribute_name: str,
@@ -261,42 +294,40 @@ def _apply_live_position_camera_relative(
 ) -> None:
     # Route live position through the object's rest orientation so device
     # "forward" follows where the object points, instead of a fixed world axis.
-    # Mirrors the live-rotation baseline/anchor scheme: on the first sample,
-    # capture the object's rest location + world orientation and the device's
-    # current position as the anchor; each later sample applies the device
-    # displacement (incoming - anchor) rotated into the rest orientation.
-    incoming = mathutils.Vector((float(value[0]), float(value[1]), float(value[2])))
+    # The math (baseline/anchor scheme, device->local re-express, re-anchor on
+    # translation jumps) lives in calibration.py and runs fully in WORLD space;
+    # this wrapper reads the object's world transform, applies one step, and
+    # converts the resulting world target back into obj.location.
     key = _rotation_calibration_key(obj, attribute_name)
-    calibration = _LIVE_POSITION_CALIBRATIONS.get(key)
-    if calibration is None:
-        baseline_quat = obj.matrix_world.to_quaternion()
-        baseline_quat.normalize()
-        calibration = _LivePositionCalibration(
-            baseline_location=tuple(float(component) for component in obj.location),
-            baseline_quat_wxyz=_quat_to_wxyz_tuple(baseline_quat),
-            anchor_position=(incoming.x, incoming.y, incoming.z),
-        )
-        _LIVE_POSITION_CALIBRATIONS[key] = calibration
+    previous_calibration = _LIVE_POSITION_CALIBRATIONS.get(key)
+    world_matrix = obj.matrix_world
+    world_quat = world_matrix.to_quaternion()
+    world_quat.normalize()
+    result = apply_live_position_camera_relative(
+        (float(value[0]), float(value[1]), float(value[2])),
+        previous_calibration,
+        current_world_location=tuple(float(component) for component in world_matrix.translation),
+        current_world_rotation_wxyz=_quat_to_wxyz_tuple(world_quat),
+    )
+    _LIVE_POSITION_CALIBRATIONS[key] = result.calibration
+    if previous_calibration is None:
         LOGGER.debug(
             "Live position calibration anchored object=%s baseline_loc=%s anchor=%s",
             obj.name,
-            calibration.baseline_location,
-            calibration.anchor_position,
+            result.calibration.baseline_world_location,
+            result.calibration.anchor_position,
+        )
+    elif result.reanchored:
+        LOGGER.debug(
+            "Live position calibration re-anchored object=%s attr=%s anchor=%s",
+            obj.name,
+            attribute_name,
+            result.calibration.anchor_position,
         )
 
-    baseline_location = mathutils.Vector(calibration.baseline_location)
-    anchor_position = mathutils.Vector(calibration.anchor_position)
-    baseline_quat = _quat_from_wxyz_tuple(calibration.baseline_quat_wxyz)
-
-    # delta = device displacement since the anchor, in the iOS-converted axes
-    # (X=right, Y=forward, Z=up). Re-express it in the object's local axes
-    # (Blender camera: X=right, Y=up, -Z=forward) before rotating into world by
-    # baseline_quat. That re-express is a fixed Rx(-90deg): (x, y, z) -> (x, z, -y).
-    # Empirically confirmed live: without it, forward/back swapped with up/down.
-    delta = incoming - anchor_position
-    local_delta = mathutils.Vector((delta.x, delta.z, -delta.y))
-    applied = baseline_location + (baseline_quat @ local_delta)
-
+    applied = _world_location_to_object_location(obj, mathutils.Vector(result.world_location))
+    if applied is None:
+        return
     obj.location[0] = applied.x
     obj.location[1] = applied.y
     obj.location[2] = applied.z
@@ -307,67 +338,39 @@ def _apply_live_rotation_quaternion(
     attribute_name: str,
     runtime_xyzw: Any,
 ) -> list[float]:
-    incoming_wxyz_raw = tuple(_quat_runtime_xyzw_to_blender_wxyz(runtime_xyzw))
+    # The math (shortest-path sign fix, baseline/anchor delta, re-anchor on
+    # >ROTATION_REANCHOR_ANGLE_RAD jumps) lives in calibration.py; this wrapper
+    # feeds it the object's current rotation and writes the result back.
     calibration_key = _rotation_calibration_key(obj, attribute_name)
-    calibration = _LIVE_ROTATION_CALIBRATIONS.get(calibration_key)
-
-    incoming_wxyz = incoming_wxyz_raw
-    if calibration is not None and _quat_dot_wxyz(calibration.previous_incoming_wxyz, incoming_wxyz) < 0:
-        # q and -q are equivalent; preserve shortest-path continuity.
-        incoming_wxyz = tuple(-component for component in incoming_wxyz)
-
-    incoming_quat = _quat_from_wxyz_tuple(incoming_wxyz)
-    if calibration is None:
-        baseline_quat = obj.rotation_quaternion.copy()
-        baseline_quat.normalize()
-        calibration = _LiveRotationCalibration(
-            baseline_wxyz=_quat_to_wxyz_tuple(baseline_quat),
-            anchor_wxyz=incoming_wxyz,
-            previous_incoming_wxyz=incoming_wxyz,
-        )
-        _LIVE_ROTATION_CALIBRATIONS[calibration_key] = calibration
+    previous_calibration = _LIVE_ROTATION_CALIBRATIONS.get(calibration_key)
+    result = apply_live_rotation(
+        [float(part) for part in runtime_xyzw],
+        previous_calibration,
+        current_rotation_wxyz=_quat_to_wxyz_tuple(obj.rotation_quaternion),
+    )
+    _LIVE_ROTATION_CALIBRATIONS[calibration_key] = result.calibration
+    if previous_calibration is None:
         LOGGER.debug(
             "Live rotation calibration anchored object=%s attr=%s anchor_wxyz=%s baseline_wxyz=%s",
             obj.name,
             attribute_name,
-            calibration.anchor_wxyz,
-            calibration.baseline_wxyz,
+            result.calibration.anchor_wxyz,
+            result.calibration.baseline_wxyz,
         )
-
-    baseline_quat = _quat_from_wxyz_tuple(calibration.baseline_wxyz)
-    anchor_quat = _quat_from_wxyz_tuple(calibration.anchor_wxyz)
-    delta_quat = anchor_quat.inverted() @ incoming_quat
-    delta_angle = abs(float(delta_quat.angle))
-    if delta_angle > _LIVE_ROTATION_RECALIBRATE_ANGLE_RAD:
-        # Re-anchor when upstream origin is re-zeroed mid-stream to avoid rotational snaps.
-        baseline_quat = obj.rotation_quaternion.copy()
-        baseline_quat.normalize()
-        calibration = _LiveRotationCalibration(
-            baseline_wxyz=_quat_to_wxyz_tuple(baseline_quat),
-            anchor_wxyz=incoming_wxyz,
-            previous_incoming_wxyz=incoming_wxyz,
-        )
-        _LIVE_ROTATION_CALIBRATIONS[calibration_key] = calibration
+    elif result.reanchored:
         LOGGER.debug(
-            "Live rotation calibration re-anchored object=%s attr=%s delta_angle=%.4f",
+            "Live rotation calibration re-anchored object=%s attr=%s",
             obj.name,
             attribute_name,
-            delta_angle,
         )
-        delta_quat = mathutils.Quaternion((1.0, 0.0, 0.0, 0.0))
 
-    applied_quat = baseline_quat @ delta_quat
-    applied_quat.normalize()
-    applied_wxyz = _quat_to_wxyz_tuple(applied_quat)
-    calibration.previous_incoming_wxyz = incoming_wxyz
-    _LIVE_ROTATION_CALIBRATIONS[calibration_key] = calibration
-
+    applied_wxyz = result.applied_wxyz
     obj.rotation_mode = "QUATERNION"
     obj.rotation_quaternion[0] = applied_wxyz[0]
     obj.rotation_quaternion[1] = applied_wxyz[1]
     obj.rotation_quaternion[2] = applied_wxyz[2]
     obj.rotation_quaternion[3] = applied_wxyz[3]
-    return [applied_wxyz[0], applied_wxyz[1], applied_wxyz[2], applied_wxyz[3]]
+    return list(applied_wxyz)
 
 
 def _all_target_attributes_for_object(target_object: bpy.types.Object) -> list[str]:
@@ -439,12 +442,20 @@ def _validate_target_attribute_for_object(
 
 
 class MotionStageMappingItem(PropertyGroup):
+    # Persisted mapping INTENT: everything needed to rebuild SERVICE.mappings
+    # after a .blend reload (remote registrations are runtime-only and are
+    # recreated on runtime start, never persisted).
     mapping_id: StringProperty(name="Mapping ID")
     source_output: StringProperty(name="Source Output")
+    source_device: StringProperty(name="Source Device")
     target_object_id: StringProperty(name="Target Object ID")
     target_object_name: StringProperty(name="Target Object")
     target_attribute: StringProperty(name="Target Attribute")
     component_mask: StringProperty(name="Component Mask")
+    sync_error: StringProperty(
+        name="Sync Error",
+        description="Last error re-registering this mapping with the server (empty when healthy)",
+    )
 
 
 class MotionStageAddonState(PropertyGroup):
@@ -569,15 +580,95 @@ def _sync_mappings(settings: MotionStageAddonState) -> None:
         row = settings.mappings.add()
         row.mapping_id = mapping.mapping_id
         row.source_output = mapping.source_output
+        row.source_device = mapping.source_device or ""
         row.target_object_id = mapping.target_object_id
         row.target_object_name = mapping.target_object_name
         row.target_attribute = mapping.target_attribute
         row.component_mask = ",".join(str(part) for part in mapping.component_mask)
+        row.sync_error = SERVICE.mapping_sync_errors.get(mapping.mapping_id, "")
 
     if settings.mappings:
         settings.active_mapping_index = min(max(settings.active_mapping_index, 0), len(settings.mappings) - 1)
     else:
         settings.active_mapping_index = -1
+
+
+def _persisted_mapping_rows(settings: MotionStageAddonState) -> list[dict[str, Any]]:
+    """Persisted mapping intent as plain dicts (input to the bpy-free rebuild)."""
+    return [
+        {
+            "mapping_id": row.mapping_id,
+            "source_output": row.source_output,
+            "source_device": row.source_device,
+            "target_object_id": row.target_object_id,
+            "target_object_name": row.target_object_name,
+            "target_attribute": row.target_attribute,
+            "component_mask": row.component_mask,
+        }
+        for row in settings.mappings
+    ]
+
+
+@bpy.app.handlers.persistent
+def _load_post_rehydrate_mappings(*_args: Any) -> None:
+    """Rebuild SERVICE.mappings from the .blend's persisted rows after file load.
+
+    SERVICE is a module singleton that outlives file loads; without this, the
+    freshly loaded file's mappings would be silently replaced by the previous
+    file's in-memory state on the next _sync_mappings.
+
+    When the runtime keeps running across File > Open, the previous file's
+    remote registrations are removed from the still-running server first (so
+    they don't leak), then the new file's mappings are rehydrated and taken
+    live via the reregistration pass (failures land on the rows' sync_error).
+    """
+    try:
+        settings = _state_or_none(bpy.context)
+        if settings is None:
+            return
+        runtime_running = SERVICE.server is not None
+        if runtime_running:
+            SERVICE.unregister_all_remote_mappings()
+        count = SERVICE.rehydrate_mappings(_persisted_mapping_rows(settings))
+        if runtime_running:
+            try:
+                # The server still holds the previous file's scene; sync the
+                # new file's scene so the reregistered mappings target objects
+                # the server actually knows about.
+                _sync_runtime_scene_from_dcc(bpy.context, settings)
+            except Exception:
+                LOGGER.exception("Scene resync after file load failed")
+            _registered, failures = SERVICE.reregister_unbound_mappings()
+            if failures:
+                LOGGER.warning(
+                    "Failed to re-register %d mapping(s) after file load: %s",
+                    len(failures),
+                    ", ".join(sorted(failures)),
+                )
+        _sync_mappings(settings)
+        LOGGER.info("Rehydrated %d mapping(s) from loaded file", count)
+    except Exception:
+        LOGGER.exception("Mapping rehydration after file load failed")
+
+
+@bpy.app.handlers.persistent
+def _undo_post_resync_mappings(*_args: Any) -> None:
+    """Re-sync SERVICE.mappings from the persisted rows after undo/redo.
+
+    Registered on both undo_post and redo_post: undo AND redo rewind/replay
+    the CollectionProperty but not the module-level SERVICE state; rebuild the
+    in-memory mappings from the (now authoritative) persisted intent. When the
+    runtime is running, resync_mappings_from_rows also re-registers restored
+    mappings on the server (failures land on the rows' sync_error).
+    """
+    try:
+        settings = _state_or_none(bpy.context)
+        if settings is None:
+            return
+        if SERVICE.resync_mappings_from_rows(_persisted_mapping_rows(settings)):
+            _sync_mappings(settings)
+    except Exception:
+        LOGGER.exception("Mapping resync after undo/redo failed")
 
 
 def _state_payload(settings: MotionStageAddonState) -> dict[str, Any]:
@@ -1292,7 +1383,7 @@ def _live_update_timer() -> float:
             LOGGER.info(
                 "Scene state: mode=%s mappings=%d pending=%d",
                 snapshot.mode.value,
-                len(snapshot.mappings),
+                snapshot.mapping_count,
                 len(SERVICE._pending_samples),
             )
 
@@ -1338,12 +1429,10 @@ def _live_update_timer() -> float:
         if settings is not None and (catalog_changed or runtime_changed):
             _sync_state(settings)
             _sync_mappings(settings)
-
-        # Sync mapping target from viewport selection.
-        active_obj = getattr(bpy.context, "active_object", None)
-        if settings is not None and active_obj is not None:
-            if settings.mapping_target_object != active_obj.name:
-                settings.mapping_target_object = active_obj.name
+            # Diagnostics: state-change log lives here (timer, change-gated),
+            # never in panel draw code — building/serializing the payload on
+            # every redraw is wasted work.
+            _log_state_if_changed(settings, "timer_update")
 
         # Keep the 3D view redrawing while streaming so draw-handler capture
         # continues even when no other state is changing.
@@ -1420,6 +1509,18 @@ def _start_runtime(context: bpy.types.Context, settings: MotionStageAddonState) 
         sdk_path=settings.sdk_path or None,
     )
     _sync_runtime_scene_from_dcc(context, settings)
+    # Mappings that survived a stop/reload carry intent but no live remote
+    # registration; recreate them on the freshly started server. Failures are
+    # recorded per-mapping (sync_error on the row) and never abort startup.
+    registered, failures = SERVICE.reregister_unbound_mappings()
+    if failures:
+        LOGGER.warning(
+            "Failed to re-register %d mapping(s) with server: %s",
+            len(failures),
+            ", ".join(sorted(failures)),
+        )
+    elif registered:
+        LOGGER.info("Re-registered %d mapping(s) with server on start", registered)
     _sync_state(settings)
     _sync_mappings(settings)
     _log_state_if_changed(settings, "runtime_started")
@@ -2292,47 +2393,6 @@ def _stop_video_streaming() -> None:
     SERVICE.stop_video_streaming()
 
 
-class MOTIONSTAGE_UL_mappings(UIList):
-    bl_idname = "MOTIONSTAGE_UL_mappings"
-
-    def filter_items(
-        self,
-        context: bpy.types.Context,
-        data: Any,
-        propname: str,
-    ) -> tuple[list[int], list[int]]:
-        items = getattr(data, propname)
-        flt_flags = [self.bitflag_filter_item] * len(items)
-
-        active_obj = context.active_object
-        if active_obj is not None:
-            for idx, item in enumerate(items):
-                if item.target_object_name != active_obj.name:
-                    flt_flags[idx] = 0
-
-        return flt_flags, []
-
-    def draw_item(
-        self,
-        context: bpy.types.Context,
-        layout: bpy.types.UILayout,
-        _data: Any,
-        item: MotionStageMappingItem,
-        _icon: int,
-        _active_data: Any,
-        _active_propname: str,
-        _index: int,
-        _flt_flag: int,
-    ) -> None:
-        source_label = _display_source_output(item.source_output) or "(unassigned)"
-        active_obj = context.active_object
-        if active_obj and item.target_object_name == active_obj.name:
-            layout.label(text=f"{source_label} \u2192 .{item.target_attribute}")
-        else:
-            target_label = item.target_object_name or item.target_object_id
-            layout.label(text=f"{source_label} \u2192 {target_label}.{item.target_attribute}")
-
-
 class MOTIONSTAGE_PT_panel(Panel):
     bl_label = "MotionStage"
     bl_idname = "MOTIONSTAGE_PT_panel"
@@ -2385,9 +2445,10 @@ def _draw_main_header(
 ) -> None:
     """Launcher panel. The operator surface (mode, mappings, baseline, recording,
     takes, settings) now lives in the server-served Companion UI; the addon is the
-    DccAdapter (scene sync + apply + capture) plus this runtime launcher."""
-    _log_state_if_changed(settings, "ui_draw")
+    DccAdapter (scene sync + apply + capture) plus this runtime launcher.
 
+    Draw code must stay cheap — it runs on every redraw. State-change logging
+    happens in the live-update timer, never here."""
     col = layout.column(align=True)
     col.scale_y = 1.3
     col.operator(
@@ -2415,10 +2476,32 @@ def _draw_main_header(
         grid.label(text=f"Clients: {len(SERVICE.client_items())}")
         grid.label(text=f"Mappings: {snapshot.mapping_count}")
 
+    _draw_refresh_health_warning(layout, snapshot)
+
     note = layout.column(align=True)
     note.scale_y = 0.85
     note.label(text="Controls moved to the Companion UI:", icon="INFO")
     note.label(text="mode · recording · mappings · baseline · takes")
+
+
+def _draw_refresh_health_warning(
+    layout: bpy.types.UILayout,
+    snapshot: ServiceSnapshot,
+) -> None:
+    """Warning row when the running server stops answering refresh polls."""
+    warning = refresh_health_warning(
+        is_connected=snapshot.is_connected,
+        last_sources_refresh=snapshot.last_sources_refresh,
+        last_sources_error=snapshot.last_sources_error,
+        last_runtime_refresh=snapshot.last_runtime_refresh,
+        last_runtime_error=snapshot.last_runtime_error,
+        now_monotonic=time.monotonic(),
+    )
+    if warning is None:
+        return
+    warn_row = layout.row()
+    warn_row.alert = True
+    warn_row.label(text=warning, icon="ERROR")
 
 
 def _draw_status(
@@ -2430,6 +2513,7 @@ def _draw_status(
     col = layout.column(align=True)
     status_icon = "LINKED" if snapshot.is_connected else "UNLINKED"
     col.label(text=f"Status: {'Connected' if snapshot.is_connected else 'Disconnected'}", icon=status_icon)
+    _draw_refresh_health_warning(col, snapshot)
     col.label(text=f"Endpoint: {snapshot.endpoint or 'n/a'}")
     col.label(text=f"Mode: {snapshot.mode.value}")
     col.separator()
@@ -2534,21 +2618,12 @@ def _draw_mappings(
     source_action_row.operator("motionstage.mapping_assign_source", icon="LINKED")
     source_action_row.operator("motionstage.mapping_clear_source", icon="UNLINKED")
 
-    active_obj = context.active_object
-    if active_obj is not None:
-        layout.label(text=f"Showing: {active_obj.name}", icon="RESTRICT_SELECT_OFF")
-    else:
-        layout.label(text="Showing: All Mappings", icon="OBJECT_DATA")
-
-    layout.template_list(
-        "MOTIONSTAGE_UL_mappings",
-        "",
-        settings,
-        "mappings",
-        settings,
-        "active_mapping_index",
-        rows=3,
-    )
+    # The mapping UIList (MOTIONSTAGE_UL_mappings) was removed with the
+    # unregistered legacy panels; the mapping list now lives in the Companion UI.
+    for mapping in settings.mappings:
+        source_label = _display_source_output(mapping.source_output) or "(unassigned)"
+        target_label = mapping.target_object_name or mapping.target_object_id
+        layout.label(text=f"{source_label} → {target_label}.{mapping.target_attribute}")
 
 
 def _draw_baseline(
@@ -2823,6 +2898,15 @@ def register() -> None:
     bpy.types.Scene.motionstage_state = PointerProperty(type=MotionStageAddonState)
     _LAST_SOURCE_CATALOG_REVISION = SERVICE.source_catalog_revision()
 
+    if _load_post_rehydrate_mappings not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_load_post_rehydrate_mappings)
+    if _undo_post_resync_mappings not in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.append(_undo_post_resync_mappings)
+    # Redo replays the CollectionProperty just like undo rewinds it; without
+    # this, redo desyncs SERVICE.mappings from the persisted rows.
+    if _undo_post_resync_mappings not in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.append(_undo_post_resync_mappings)
+
     if not bpy.app.timers.is_registered(_live_update_timer):
         bpy.app.timers.register(_live_update_timer, persistent=True)
 
@@ -2832,6 +2916,13 @@ def unregister() -> None:
 
     if bpy.app.timers.is_registered(_live_update_timer):
         bpy.app.timers.unregister(_live_update_timer)
+
+    if _load_post_rehydrate_mappings in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_load_post_rehydrate_mappings)
+    if _undo_post_resync_mappings in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.remove(_undo_post_resync_mappings)
+    if _undo_post_resync_mappings in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.remove(_undo_post_resync_mappings)
 
     if hasattr(bpy.types.Scene, "motionstage_state"):
         del bpy.types.Scene.motionstage_state

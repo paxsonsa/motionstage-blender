@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -11,6 +12,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ADDON_ROOT_FILES = ("__init__.py", "blender_manifest.toml")
 ADDON_PACKAGE_DIR = "motionstage_blender"
+REQUIRED_SDK_PACKAGE_ENTRY = "vendor/site-packages/motionstage_sdk/__init__.py"
+NATIVE_EXTENSION_PREFIX = "vendor/site-packages/motionstage_sdk_rust"
+NATIVE_EXTENSION_SUFFIXES = (".so", ".pyd", ".dylib")
 
 
 def _manifest_version(repo_root: Path) -> str:
@@ -156,6 +160,34 @@ def build_bundle(
     return bundle_path
 
 
+def verify_bundle(bundle_path: Path) -> list[str]:
+    """Return a list of problems with the bundle (empty when the bundle is complete).
+
+    Checks that the pure-Python motionstage_sdk package and the native
+    motionstage_sdk_rust extension are both vendored into the bundle.
+    """
+    if not bundle_path.exists():
+        return [f"Bundle not found: {bundle_path}"]
+
+    with zipfile.ZipFile(bundle_path) as archive:
+        members = set(archive.namelist())
+
+    problems: list[str] = []
+    if REQUIRED_SDK_PACKAGE_ENTRY not in members:
+        problems.append(f"missing {REQUIRED_SDK_PACKAGE_ENTRY}")
+    native_extensions = [
+        name
+        for name in members
+        if name.startswith(NATIVE_EXTENSION_PREFIX) and name.endswith(NATIVE_EXTENSION_SUFFIXES)
+    ]
+    if not native_extensions:
+        problems.append(
+            f"missing native extension {NATIVE_EXTENSION_PREFIX}*"
+            f"{{{', '.join(NATIVE_EXTENSION_SUFFIXES)}}}"
+        )
+    return problems
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build a distributable bundle zip that includes the Blender add-on and MotionStage Python bindings."
@@ -194,11 +226,29 @@ def _parse_args() -> argparse.Namespace:
              "Top-level packages found here (directories with __init__.py) are "
              "copied into vendor/site-packages alongside the compiled extension.",
     )
+    parser.add_argument(
+        "--verify-bundle",
+        type=Path,
+        help="Verify that an existing bundle zip vendors the motionstage_sdk "
+             "package and the native motionstage_sdk_rust extension, then exit.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
+
+    if args.verify_bundle:
+        bundle_path = args.verify_bundle.resolve()
+        problems = verify_bundle(bundle_path)
+        if problems:
+            print(f"Bundle verification failed for {bundle_path}:", file=sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file=sys.stderr)
+            return 1
+        print(f"Bundle verification OK: {bundle_path}")
+        return 0
+
     python_tag = args.python_tag.strip() or None
     wheel_path = _resolve_wheel_path(
         bindings_wheel=args.bindings_wheel,

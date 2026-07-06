@@ -92,11 +92,87 @@ jobs:
         id: bundle
         shell: bash
         run: |
-          bundle_path="$(python scripts/build_bundle.py --bindings-wheel-dir "${RUNNER_TEMP}/wheels" --output-dir dist --python-tag cp311)"
+          bundle_path="$(python scripts/build_bundle.py --bindings-wheel-dir "${RUNNER_TEMP}/wheels" --python-sdk-dir motionstage/python --output-dir dist --python-tag cp311)"
           echo "bundle_path=${bundle_path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify bundle contents
+        shell: bash
+        run: python scripts/build_bundle.py --verify-bundle "${{ steps.bundle.outputs.bundle_path }}"
 
       - name: Upload bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: motionstage-blender-bundle-${{ matrix.os }}-py${{ matrix.python-version }}
           path: ${{ steps.bundle.outputs.bundle_path }}
+
+  blender-smoke:
+    name: blender-headless-smoke
+    runs-on: ubuntu-latest
+    needs: bundle
+    env:
+      BLENDER_VERSION: "4.2.9"
+
+    steps:
+      - name: Checkout blender repository
+        uses: actions/checkout@v5
+
+      - name: Download built bundle
+        uses: actions/download-artifact@v5
+        with:
+          name: motionstage-blender-bundle-ubuntu-latest-py3.11
+          path: bundle-artifact
+
+      - name: Install Blender runtime dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
+            libxkbcommon0 libsm6 libice6
+
+      - name: Cache Blender ${{ env.BLENDER_VERSION }}
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+
+      - name: Download Blender ${{ env.BLENDER_VERSION }}
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          major_minor="${BLENDER_VERSION%.*}"
+          url="https://download.blender.org/release/Blender${major_minor}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          echo "Downloading ${url}"
+          if ! curl --fail --location --retry 3 --retry-delay 10 --output "${RUNNER_TEMP}/blender.tar.xz" "${url}"; then
+            echo "::error::Failed to download Blender ${BLENDER_VERSION} from ${url}." \
+              "The headless smoke test requires Blender; check the URL/version and download.blender.org availability."
+            exit 1
+          fi
+          mkdir -p "${HOME}/blender"
+          tar -xJf "${RUNNER_TEMP}/blender.tar.xz" -C "${HOME}/blender" --strip-components=1
+
+      - name: Extract built bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=(bundle-artifact/*.zip)
+          if [ "${#bundles[@]}" -ne 1 ]; then
+            echo "Expected exactly one bundle zip in bundle-artifact, found: ${bundles[*]:-none}" >&2
+            exit 1
+          fi
+          python3 -m zipfile -e "${bundles[0]}" bundle-extracted
+
+      - name: Run headless Blender smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${HOME}/blender/blender" --version
+          "${HOME}/blender/blender" \
+            --background \
+            --factory-startup \
+            --python-exit-code 1 \
+            --python scripts/smoke_addon.py \
+            -- --require-bpy --addon-dir "${PWD}/bundle-extracted"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import importlib.util
 import inspect
@@ -13,7 +13,14 @@ from uuid import UUID, uuid4
 import sys
 import time
 
-from .models import KeyframePoint, MappingDefinition, MotionStageRun, RunMode, TrackSample
+from .models import (
+    KeyframePoint,
+    MappingDefinition,
+    MotionStageRun,
+    RunMode,
+    TrackSample,
+    parse_component_mask,
+)
 from .storage import load_run as load_run_file
 from .storage import save_run as save_run_file
 
@@ -40,12 +47,132 @@ class ServiceSnapshot:
     video_peer_count: int = 0
     video_status: str = "unavailable"
     video_last_frame_age_ms: int | None = None
+    last_sources_refresh: float | None = None
+    last_sources_error: str | None = None
+    last_runtime_refresh: float | None = None
+    last_runtime_error: str | None = None
 
 
 VIDEO_STATUS_UNAVAILABLE = "unavailable"
 VIDEO_STATUS_CONFIGURED = "configured"
 VIDEO_STATUS_STREAMING = "streaming"
 VIDEO_STREAM_ACTIVITY_WINDOW_NS = 2_000_000_000
+
+# Runtime state (mode + metrics) is polled every ~0.25s; if no runtime refresh
+# has succeeded for this long the connection is considered unhealthy and the
+# UI shows a warning row.
+REFRESH_STALE_AFTER_S = 2.0
+# The source/client catalog is polled every ~1.0s (it only changes on
+# connect/disconnect), so it gets a proportionally longer staleness budget.
+SOURCES_STALE_AFTER_S = 3.0
+
+
+def _poller_health_warning(
+    label: str,
+    last_refresh: float | None,
+    last_error: str | None,
+    now_monotonic: float,
+    stale_after_s: float,
+) -> str | None:
+    if last_error:
+        return f"{label} refresh failing: {last_error}"
+    if last_refresh is None:
+        # Not polled yet (just started); persistent failure sets last_error.
+        return None
+    age = now_monotonic - last_refresh
+    if age > stale_after_s:
+        return f"{label} not responding ({age:.1f}s since last refresh)"
+    return None
+
+
+def refresh_health_warning(
+    is_connected: bool,
+    last_sources_refresh: float | None,
+    last_sources_error: str | None,
+    last_runtime_refresh: float | None,
+    last_runtime_error: str | None,
+    now_monotonic: float,
+    sources_stale_after_s: float = SOURCES_STALE_AFTER_S,
+    runtime_stale_after_s: float = REFRESH_STALE_AFTER_S,
+) -> str | None:
+    """Human-readable connection-health warning, or None when healthy.
+
+    The sources poller (~1.0s) and runtime poller (~0.25s) each track their own
+    error slot and last-success timestamp; the warning fires when EITHER has a
+    standing error or has gone stale, so a persistent sources-only failure is
+    not masked by succeeding runtime polls (and vice versa). bpy-free so the
+    staleness/error policy is unit-testable; the panel draw code passes
+    snapshot fields plus time.monotonic().
+    """
+    if not is_connected:
+        return None
+    runtime_warning = _poller_health_warning(
+        "Runtime",
+        last_runtime_refresh,
+        last_runtime_error,
+        now_monotonic,
+        runtime_stale_after_s,
+    )
+    if runtime_warning:
+        return runtime_warning
+    return _poller_health_warning(
+        "Sources",
+        last_sources_refresh,
+        last_sources_error,
+        now_monotonic,
+        sources_stale_after_s,
+    )
+
+
+def mapping_from_persisted_row(row: dict[str, Any]) -> MappingDefinition | None:
+    """Rebuild one mapping's INTENT from a persisted row (plain dict).
+
+    Rows carry target object id/attribute, source device/output and component
+    mask. The remote registration is never persisted — a rehydrated mapping
+    always starts with remote_mapping_id=None and is re-registered against the
+    server when the runtime starts. Returns None for rows missing the minimum
+    intent (target object id + attribute).
+    """
+    target_object_id = str(row.get("target_object_id") or "").strip()
+    target_attribute = str(row.get("target_attribute") or "").strip()
+    if not target_object_id or not target_attribute:
+        return None
+
+    mapping_id = str(row.get("mapping_id") or "").strip() or str(uuid4())
+    source_output = str(row.get("source_output") or "").strip()
+    source_device = str(row.get("source_device") or "").strip() or None
+
+    raw_mask = row.get("component_mask")
+    if isinstance(raw_mask, str):
+        try:
+            component_mask = parse_component_mask(raw_mask)
+        except ValueError:
+            component_mask = ()
+    elif isinstance(raw_mask, (list, tuple)):
+        component_mask = tuple(int(part) for part in raw_mask)
+    else:
+        component_mask = ()
+
+    return MappingDefinition(
+        mapping_id=mapping_id,
+        source_output=source_output,
+        source_device=source_device,
+        target_object_id=target_object_id,
+        target_object_name=str(row.get("target_object_name") or "").strip(),
+        target_attribute=target_attribute,
+        component_mask=component_mask,
+        remote_mapping_id=None,
+    )
+
+
+def mappings_from_persisted_rows(rows: list[dict[str, Any]]) -> dict[str, MappingDefinition]:
+    """Rebuild the mappings dict from persisted rows, skipping invalid rows."""
+    mappings: dict[str, MappingDefinition] = {}
+    for row in rows:
+        mapping = mapping_from_persisted_row(row)
+        if mapping is not None:
+            mappings[mapping.mapping_id] = mapping
+    return mappings
 
 
 # Default MotionStage target attributes to auto-create per Blender object type.
@@ -111,6 +238,10 @@ class MotionStageService:
         self.scene_id: str | None = None
         self.source_device: UUID = source_device_factory()
         self.mappings: dict[str, MappingDefinition] = {}
+        # Re-registration failures keyed by local mapping_id, surfaced on the
+        # persisted rows so the UI can mark mappings that could not be recreated
+        # on the server after a restart/reload.
+        self.mapping_sync_errors: dict[str, str] = {}
         self.samples: list[TrackSample] = []
         self.loaded_run: MotionStageRun | None = None
         self._pending_samples: deque[TrackSample] = deque()
@@ -123,6 +254,16 @@ class MotionStageService:
         self._source_catalog_dirty: bool = True
         self._last_metrics: tuple[int, int, int, int, int, int, int] | None = None
         self._seen_attribute_batches: bool = False
+
+        # Connection health, tracked per poller: monotonic timestamp of the
+        # last successful poll and the last poll error (None while healthy) for
+        # the sources poller (refresh_sources_from_server) and the runtime
+        # poller (refresh_runtime_state_from_server). Written only by the
+        # main-thread refresh_* methods (single-writer discipline).
+        self.last_sources_refresh: float | None = None
+        self.last_sources_error: str | None = None
+        self.last_runtime_refresh: float | None = None
+        self.last_runtime_error: str | None = None
 
         # Video streaming state
         self._video_capture: Any | None = None
@@ -161,6 +302,7 @@ class MotionStageService:
         self.mode = RunMode.STOPPED
         self._source_catalog_dirty = True
         self._seen_attribute_batches = False
+        self._reset_refresh_health()
         LOGGER.info("MotionStage service started at %s", self.endpoint)
         return self.endpoint
 
@@ -209,7 +351,18 @@ class MotionStageService:
         self._source_catalog_dirty = True
         self._seen_attribute_batches = False
         self._companion_ui_port = None
+        self._reset_refresh_health()
+        # Server-side registrations died with the server; keep the mapping
+        # intent but forget the dead remote ids so a later start re-registers.
+        self.invalidate_remote_mappings()
+        self.mapping_sync_errors.clear()
         LOGGER.info("MotionStage service stopped")
+
+    def _reset_refresh_health(self) -> None:
+        self.last_sources_refresh = None
+        self.last_sources_error = None
+        self.last_runtime_refresh = None
+        self.last_runtime_error = None
 
     def start_companion_ui(self) -> int:
         """Start the browser-served companion UI (idempotent) and return its port.
@@ -373,6 +526,7 @@ class MotionStageService:
     def remove_mapping(self, mapping_id: str) -> None:
         self._require_server()
         mapping = self.mappings.pop(mapping_id, None)
+        self.mapping_sync_errors.pop(mapping_id, None)
         if mapping is None:
             return
         if mapping.remote_mapping_id:
@@ -383,6 +537,224 @@ class MotionStageService:
             mapping.target_object_name,
             mapping.target_attribute,
         )
+
+    def rehydrate_mappings(self, rows: list[dict[str, Any]]) -> int:
+        """Replace the in-memory mappings with intent rebuilt from persisted rows.
+
+        Used after a .blend file load: the persisted CollectionProperty is the
+        only surviving record of the user's mapping intent, and any remote
+        registrations belong to a scene the server no longer has, so every
+        rehydrated mapping starts with remote_mapping_id=None.
+        """
+        self.mappings = mappings_from_persisted_rows(rows)
+        self.mapping_sync_errors.clear()
+        LOGGER.info("Mappings rehydrated from persisted rows: %d", len(self.mappings))
+        return len(self.mappings)
+
+    def resync_mappings_from_rows(self, rows: list[dict[str, Any]]) -> bool:
+        """Re-sync the in-memory mappings from persisted rows (undo/redo path).
+
+        Cheap rebuild from intent: mappings whose intent is unchanged keep their
+        live remote registration; changed or removed mappings drop theirs (the
+        stale remote mapping is removed from the server when one is connected),
+        and new/changed mappings are re-registered immediately when the runtime
+        is running (failures land in mapping_sync_errors, never raise) or left
+        unregistered for the next reregister_unbound_mappings() pass otherwise.
+        Returns True when anything changed.
+        """
+        desired = mappings_from_persisted_rows(rows)
+        changed = False
+
+        rebuilt: dict[str, MappingDefinition] = {}
+        for mapping_id, mapping in desired.items():
+            existing = self.mappings.get(mapping_id)
+            if existing is not None and self._same_mapping_intent(existing, mapping):
+                rebuilt[mapping_id] = existing
+                continue
+            if existing is not None and existing.remote_mapping_id and self.server is not None:
+                try:
+                    self._remove_remote_mapping(existing.remote_mapping_id)
+                except Exception:
+                    LOGGER.exception(
+                        "Failed to remove stale remote mapping during resync: %s",
+                        existing.remote_mapping_id,
+                    )
+            rebuilt[mapping_id] = mapping
+            changed = True
+
+        for mapping_id, existing in self.mappings.items():
+            if mapping_id in desired:
+                continue
+            changed = True
+            self.mapping_sync_errors.pop(mapping_id, None)
+            if existing.remote_mapping_id and self.server is not None:
+                try:
+                    self._remove_remote_mapping(existing.remote_mapping_id)
+                except Exception:
+                    LOGGER.exception(
+                        "Failed to remove dropped remote mapping during resync: %s",
+                        existing.remote_mapping_id,
+                    )
+
+        self.mappings = rebuilt
+        if changed:
+            LOGGER.info("Mappings re-synced from persisted rows: %d", len(self.mappings))
+            if self.server is not None:
+                # Undo/redo during a LIVE session: restored/changed mappings
+                # start with remote_mapping_id=None and would otherwise stay
+                # dead until the next runtime restart. Re-register them now;
+                # per-mapping failures are recorded in mapping_sync_errors.
+                registered, failures = self.reregister_unbound_mappings()
+                if failures:
+                    LOGGER.warning(
+                        "Failed to re-register %d mapping(s) after resync: %s",
+                        len(failures),
+                        ", ".join(sorted(failures)),
+                    )
+                elif registered:
+                    LOGGER.info("Re-registered %d mapping(s) after resync", registered)
+        return changed
+
+    @staticmethod
+    def _same_mapping_intent(lhs: MappingDefinition, rhs: MappingDefinition) -> bool:
+        return (
+            lhs.source_output == rhs.source_output
+            and lhs.source_device == rhs.source_device
+            and lhs.target_object_id == rhs.target_object_id
+            and lhs.target_attribute == rhs.target_attribute
+            and lhs.component_mask == rhs.component_mask
+        )
+
+    def invalidate_remote_mappings(self) -> None:
+        """Forget remote registrations (they are dead once the server stops)."""
+        if not self.mappings:
+            return
+        self.mappings = {
+            mapping_id: replace(mapping, remote_mapping_id=None)
+            for mapping_id, mapping in self.mappings.items()
+        }
+
+    def unregister_all_remote_mappings(self) -> int:
+        """Best-effort removal of every live remote registration from the server.
+
+        Used before adopting a different file's mapping intent while the
+        runtime keeps running (File > Open): without this, the previous file's
+        registrations leak on the still-running server. Removal failures are
+        tolerated (logged) — the remote id is forgotten either way. Returns the
+        number of registrations that were dropped.
+        """
+        if self.server is None:
+            return 0
+        dropped = 0
+        for mapping_id, mapping in list(self.mappings.items()):
+            if not mapping.remote_mapping_id:
+                continue
+            try:
+                self._remove_remote_mapping(mapping.remote_mapping_id)
+            except Exception:
+                LOGGER.exception(
+                    "Failed to remove remote mapping %s during unregister-all",
+                    mapping.remote_mapping_id,
+                )
+            self.mappings[mapping_id] = replace(mapping, remote_mapping_id=None)
+            dropped += 1
+        if dropped:
+            LOGGER.info("Unregistered %d remote mapping(s) from server", dropped)
+        return dropped
+
+    def reregister_unbound_mappings(self) -> tuple[int, dict[str, str]]:
+        """Re-register mappings that carry a source but no remote registration.
+
+        Called after the runtime (re)starts: rehydrated/invalidated mappings
+        have remote_mapping_id=None and must be recreated on the server via the
+        normal create-mapping path. Failures never raise — they are recorded in
+        mapping_sync_errors (keyed by mapping_id) so the persisted rows can be
+        marked. Returns (registered_count, failures).
+        """
+        failures: dict[str, str] = {}
+        if self.server is None:
+            return (0, failures)
+
+        registered = 0
+        for mapping_id, mapping in list(self.mappings.items()):
+            if mapping.remote_mapping_id is not None:
+                continue
+            if not mapping.source_output:
+                # Unassigned mapping: nothing to register (not an error).
+                continue
+            if not mapping.source_device:
+                # Rows persisted by older addon versions lack source_device;
+                # recover it from the "<device-id>.<attribute>" output prefix
+                # when possible, otherwise surface a sync error instead of
+                # silently skipping.
+                recovered_device = self._recover_source_device_from_output(mapping.source_output)
+                if recovered_device is None:
+                    message = (
+                        "source device missing and not recoverable from "
+                        f"source output '{mapping.source_output}'"
+                    )
+                    failures[mapping_id] = message
+                    self.mapping_sync_errors[mapping_id] = message
+                    LOGGER.warning(
+                        "Cannot re-register mapping %s (%s -> %s.%s): %s",
+                        mapping_id,
+                        mapping.source_output,
+                        mapping.target_object_name,
+                        mapping.target_attribute,
+                        message,
+                    )
+                    continue
+                mapping = replace(mapping, source_device=recovered_device)
+                self.mappings[mapping_id] = mapping
+                LOGGER.info(
+                    "Recovered source device %s for mapping %s from output prefix",
+                    recovered_device,
+                    mapping_id,
+                )
+            try:
+                remote_mapping_id = self._create_remote_mapping(
+                    source_device=mapping.source_device,
+                    source_output=mapping.source_output,
+                    target_object_id=mapping.target_object_id,
+                    target_attribute=mapping.target_attribute,
+                    component_mask=mapping.component_mask,
+                )
+            except Exception as err:
+                message = str(err) or err.__class__.__name__
+                failures[mapping_id] = message
+                self.mapping_sync_errors[mapping_id] = message
+                LOGGER.exception(
+                    "Failed to re-register mapping %s (%s -> %s.%s)",
+                    mapping_id,
+                    mapping.source_output,
+                    mapping.target_object_name,
+                    mapping.target_attribute,
+                )
+                continue
+            self.mappings[mapping_id] = replace(mapping, remote_mapping_id=remote_mapping_id)
+            self.mapping_sync_errors.pop(mapping_id, None)
+            registered += 1
+
+        if registered:
+            LOGGER.info("Re-registered %d mapping(s) with server", registered)
+        return (registered, failures)
+
+    @staticmethod
+    def _recover_source_device_from_output(source_output: str) -> str | None:
+        """Device id from a "<device-id>.<attribute>" source output, or None.
+
+        Only a prefix that parses as the expected id format (UUID — the same
+        check _normalize_source_output uses to detect an already-prefixed
+        output) is trusted; anything else is unrecoverable.
+        """
+        prefix, separator, tail = source_output.partition(".")
+        if not separator or not tail:
+            return None
+        try:
+            UUID(prefix)
+        except ValueError:
+            return None
+        return prefix
 
     def set_mapping_source(
         self,
@@ -672,11 +1044,13 @@ class MotionStageService:
 
         try:
             sessions = self.server.sessions()
-        except Exception:
+        except Exception as err:
+            self.last_sources_error = f"sessions: {str(err) or err.__class__.__name__}"
             LOGGER.exception("Failed to refresh sessions from server")
             return False
 
         if not isinstance(sessions, list):
+            self.last_sources_error = "sessions: unexpected payload"
             return False
 
         merged_names: dict[str, str] = {}
@@ -732,6 +1106,8 @@ class MotionStageService:
             )
         else:
             self._source_catalog_dirty = False
+        self.last_sources_refresh = time.monotonic()
+        self.last_sources_error = None
         return changed
 
     def refresh_runtime_state_from_server(self) -> bool:
@@ -739,11 +1115,14 @@ class MotionStageService:
             return False
 
         changed = False
+        refresh_failed = False
 
         try:
             mode_value = str(self.server.mode()).strip()
-        except Exception:
+        except Exception as err:
             mode_value = ""
+            refresh_failed = True
+            self.last_runtime_error = f"mode: {str(err) or err.__class__.__name__}"
             LOGGER.exception("Failed to read server mode")
         mapped_mode = self._mode_from_server_value(mode_value)
         if mapped_mode is not None and mapped_mode != self.mode:
@@ -753,8 +1132,10 @@ class MotionStageService:
 
         try:
             raw_metrics = self.server.metrics()
-        except Exception:
+        except Exception as err:
             raw_metrics = None
+            refresh_failed = True
+            self.last_runtime_error = f"metrics: {str(err) or err.__class__.__name__}"
             LOGGER.exception("Failed to read server metrics")
         if hasattr(raw_metrics, 'accepted_sessions'):
             # ServerMetrics dataclass from modern SDK
@@ -793,6 +1174,10 @@ class MotionStageService:
                     metrics[5],
                     metrics[6],
                 )
+
+        if not refresh_failed:
+            self.last_runtime_refresh = time.monotonic()
+            self.last_runtime_error = None
 
         return changed
 
@@ -1010,6 +1395,10 @@ class MotionStageService:
             video_peer_count=video_peer_count,
             video_status=video_status,
             video_last_frame_age_ms=video_last_frame_age_ms,
+            last_sources_refresh=self.last_sources_refresh,
+            last_sources_error=self.last_sources_error,
+            last_runtime_refresh=self.last_runtime_refresh,
+            last_runtime_error=self.last_runtime_error,
         )
 
     def _ensure_sdk_importable(self, sdk_path: str | None) -> None:

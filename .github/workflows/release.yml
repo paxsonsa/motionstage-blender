@@ -73,8 +73,12 @@ jobs:
         id: bundle
         shell: bash
         run: |
-          bundle_path="$(python scripts/build_bundle.py --bindings-wheel-dir "${RUNNER_TEMP}/wheels" --output-dir dist --python-tag cp311)"
+          bundle_path="$(python scripts/build_bundle.py --bindings-wheel-dir "${RUNNER_TEMP}/wheels" --python-sdk-dir motionstage/python --output-dir dist --python-tag cp311)"
           echo "bundle_path=${bundle_path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify bundle contents
+        shell: bash
+        run: python scripts/build_bundle.py --verify-bundle "${{ steps.bundle.outputs.bundle_path }}"
 
       - name: Upload bundle artifact
         uses: actions/upload-artifact@v4

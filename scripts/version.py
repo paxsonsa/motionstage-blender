@@ -17,6 +17,8 @@ class VersionState:
     manifest: str
     pyproject: str
     addon: str
+    manifest_blender_min: str
+    addon_blender: str
 
     def unique_versions(self) -> set[str]:
         return {self.manifest, self.pyproject, self.addon}
@@ -63,10 +65,24 @@ def read_state(repo_root: Path) -> VersionState:
         raise ValueError(f"Could not find bl_info version tuple in {addon_init_path}")
     addon_version = ".".join((addon_match.group(2), addon_match.group(3), addon_match.group(4)))
 
+    manifest_blender_min = _extract(
+        manifest_content,
+        re.compile(r'(?m)^blender_version_min\s*=\s*"([^"]+)"\s*$'),
+        manifest_path,
+    )
+    addon_blender_match = re.search(
+        r'(?m)^\s*"blender"\s*:\s*\((\d+),\s*(\d+),\s*(\d+)\),\s*$', addon_content
+    )
+    if not addon_blender_match:
+        raise ValueError(f"Could not find bl_info blender tuple in {addon_init_path}")
+    addon_blender = ".".join(addon_blender_match.groups())
+
     return VersionState(
         manifest=manifest_version,
         pyproject=pyproject_version,
         addon=addon_version,
+        manifest_blender_min=manifest_blender_min,
+        addon_blender=addon_blender,
     )
 
 
@@ -120,6 +136,13 @@ def check_versions(repo_root: Path, check_tag: str | None) -> VersionState:
             f"blender_manifest.toml={state.manifest}, "
             f"pyproject.toml={state.pyproject}, "
             f"motionstage_blender/__init__.py={state.addon}"
+        )
+
+    if state.addon_blender != state.manifest_blender_min:
+        raise ValueError(
+            "Blender minimum version mismatch: "
+            f"blender_manifest.toml blender_version_min={state.manifest_blender_min}, "
+            f'motionstage_blender/__init__.py bl_info["blender"]={state.addon_blender}'
         )
 
     if check_tag:
