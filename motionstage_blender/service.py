@@ -50,6 +50,7 @@ class ServiceSnapshot:
     video_peer_count: int = 0
     video_status: str = "unavailable"
     video_last_frame_age_ms: int | None = None
+    video_capture_warning: str | None = None
     last_event_time: float | None = None
     last_metrics_refresh: float | None = None
     last_metrics_error: str | None = None
@@ -81,6 +82,106 @@ VIDEO_STATUS_UNAVAILABLE = "unavailable"
 VIDEO_STATUS_CONFIGURED = "configured"
 VIDEO_STATUS_STREAMING = "streaming"
 VIDEO_STREAM_ACTIVITY_WINDOW_NS = 2_000_000_000
+
+# No-viewport blind spot: video capture only happens from a VIEW_3D POST_PIXEL
+# draw handler (see addon.py), so if streaming is enabled while no VIEW_3D
+# area is visible anywhere, that handler never fires and zero frames are ever
+# produced even though video_status keeps reading "configured"/"streaming"
+# forever. addon.py polls area visibility from its own (bpy-dependent)
+# main-thread timer -- which keeps running regardless of viewport visibility
+# -- and reports it here via note_view3d_area_presence(). This is
+# staleness-based, not a one-shot latch: a viewport that closes mid-stream
+# (after frames were already flowing) must warn too, so the policy always
+# measures elapsed time since the LAST successful frame push (falling back to
+# the streaming-start time when no frame has ever been pushed) rather than
+# permanently disarming after the first frame. Grace period before warning:
+# gives a legitimately-just-enabled stream (or a viewport that is about to be
+# opened / reopened) time to produce a frame.
+VIDEO_NO_VIEWPORT_GRACE_S = 5.0
+
+# Pixel format pushed to the encoder. RGBA is correct-by-default: capture.py's
+# GPU readback (`fb.read_color(..., 4, 0, 'UBYTE')`) always yields R,G,B,A
+# byte order, and the SDK's default push_video_frame path expects RGBA
+# (encode_rgba). Override with MOTIONSTAGE_VIDEO_PIXEL_FORMAT=bgra only if a
+# downstream encoder specifically requires BGRA -- doing so performs a real
+# byte-level channel swap (capture.rgba_to_bgra) before pushing via
+# push_video_frame_bgra, rather than just relabeling the same RGBA bytes.
+DEFAULT_VIDEO_PIXEL_FORMAT = "rgba"
+_VIDEO_PIXEL_FORMAT_ENV = "MOTIONSTAGE_VIDEO_PIXEL_FORMAT"
+_VALID_VIDEO_PIXEL_FORMATS = frozenset({"rgba", "bgra"})
+
+
+def resolve_video_pixel_format(
+    env: Any = None,
+    *,
+    env_var: str = _VIDEO_PIXEL_FORMAT_ENV,
+    default: str = DEFAULT_VIDEO_PIXEL_FORMAT,
+) -> str:
+    """The pixel format to push frames as: 'rgba' unless explicitly overridden.
+
+    bpy-free / side-effect-free so the default and override behavior are
+    unit-testable; ``env`` defaults to ``os.environ`` when not supplied (tests
+    pass a plain dict). An unrecognized value is treated as unset (logged and
+    ignored) rather than silently mismatching the actual buffer layout.
+    """
+    source = os.environ if env is None else env
+    requested = str(source.get(env_var, "") or "").strip().lower()
+    if not requested:
+        return default
+    if requested not in _VALID_VIDEO_PIXEL_FORMATS:
+        LOGGER.warning(
+            "Ignoring invalid %s=%r (expected 'rgba' or 'bgra'); using default '%s'",
+            env_var,
+            requested,
+            default,
+        )
+        return default
+    return requested
+
+
+def compute_video_capture_warning(
+    streaming: bool,
+    has_view3d_area: bool,
+    last_frame_monotonic: float | None,
+    streaming_started_monotonic: float | None,
+    now_monotonic: float,
+    grace_s: float = VIDEO_NO_VIEWPORT_GRACE_S,
+) -> str | None:
+    """Warning for the "no VIEW_3D area visible" video-capture blind spot.
+
+    Staleness-based, not a one-shot latch: this must also fire if a viewport
+    that was open (and streaming frames fine) closes mid-stream, not just when
+    zero frames were ever captured. So the reference point is always "how
+    long ago did we last see healthy capture activity":
+
+    * ``last_frame_monotonic`` -- monotonic time of the last successfully
+      pushed frame, or None if none has ever been pushed yet.
+    * Falls back to ``streaming_started_monotonic`` when no frame has ever
+      been pushed, so a stream that never got its first frame still warns
+      once the grace period elapses.
+
+    Returns None while healthy: not streaming, a VIEW_3D area is currently
+    visible (the capture handler can run, whatever is slow/wrong is a
+    different problem), or the reference point above is still within
+    ``grace_s``. Otherwise returns a human-readable warning instead of
+    leaving the status silently reading "configured"/"streaming" forever.
+
+    bpy-free so the policy is unit-testable; addon.py supplies
+    ``has_view3d_area`` from a real area scan, and service.py supplies
+    ``last_frame_monotonic`` updated on every successful frame push.
+    """
+    if not streaming or has_view3d_area:
+        return None
+    reference = last_frame_monotonic if last_frame_monotonic is not None else streaming_started_monotonic
+    if reference is None:
+        return None
+    if (now_monotonic - reference) < grace_s:
+        return None
+    return (
+        "No VIEW_3D viewport is visible; video capture is paused (the capture "
+        "draw handler only runs while a 3D viewport is on screen)"
+    )
+
 
 # The control plane is event-driven: server state changes arrive as delegate
 # callbacks (drained on the SDK's background thread, applied by the main-thread
@@ -376,9 +477,19 @@ class MotionStageService:
         self._video_width: int = 1280
         self._video_height: int = 720
         self._video_fps: int = 24
-        self._video_pixel_format: str = "rgba"
+        self._video_pixel_format: str = DEFAULT_VIDEO_PIXEL_FORMAT
         self._video_source_object_name: str | None = None
         self._last_video_push_ns: int | None = None
+        # No-viewport blind-spot tracking (see compute_video_capture_warning).
+        # has_view3d_area defaults True (optimistic) so a stream is never
+        # falsely flagged before addon.py's timer has reported real area
+        # visibility at least once. _last_video_frame_monotonic is the
+        # staleness reference: it is stamped on every successful frame push
+        # (not just the first) so a viewport that closes mid-stream re-arms
+        # the warning instead of it staying permanently disarmed.
+        self._video_streaming_started_monotonic: float | None = None
+        self._video_has_view3d_area: bool = True
+        self._last_video_frame_monotonic: float | None = None
 
         # Companion UI (browser-served operator surface) state
         self._companion_ui_port: int | None = None
@@ -1930,8 +2041,7 @@ class MotionStageService:
         self._video_width = width
         self._video_height = height
         self._video_fps = fps
-        requested_pixel_format = os.environ.get("MOTIONSTAGE_VIDEO_PIXEL_FORMAT", "").strip().lower()
-        self._video_pixel_format = "bgra" if requested_pixel_format == "bgra" else "rgba"
+        self._video_pixel_format = resolve_video_pixel_format()
         self._video_source_object_name = (source_object_name or "").strip() or None
 
         self.server.set_master_video_descriptor(
@@ -1953,6 +2063,13 @@ class MotionStageService:
         )
         self._video_streaming = True
         self._last_video_push_ns = None
+        self._last_video_frame_monotonic = None
+        self._video_streaming_started_monotonic = time.monotonic()
+        # Optimistic default: assume a viewport is present until addon.py's
+        # main-thread timer reports otherwise (it polls independently of the
+        # POST_PIXEL draw handler, so it keeps running even with no VIEW_3D
+        # area visible).
+        self._video_has_view3d_area = True
         if self._video_source_object_name:
             LOGGER.info(
                 "Video streaming started: %dx%d @ %dfps (source=%s)",
@@ -1969,6 +2086,9 @@ class MotionStageService:
         """Tear down viewport capture."""
         self._video_streaming = False
         self._last_video_push_ns = None
+        self._last_video_frame_monotonic = None
+        self._video_streaming_started_monotonic = None
+        self._video_has_view3d_area = True
         if self._video_capture is not None:
             self._video_capture.free()
             self._video_capture = None
@@ -1981,6 +2101,26 @@ class MotionStageService:
     @property
     def video_capture(self) -> Any | None:
         return self._video_capture
+
+    def note_view3d_area_presence(self, present: bool) -> None:
+        """Record whether any VIEW_3D area is currently visible.
+
+        Called from addon.py's main-thread timer (which keeps polling even
+        while no viewport exists, unlike the POST_PIXEL draw handler that
+        actually performs capture). Feeds compute_video_capture_warning via
+        video_capture_warning()/snapshot().
+        """
+        self._video_has_view3d_area = bool(present)
+
+    def video_capture_warning(self) -> str | None:
+        """Human-readable warning for the no-viewport capture blind spot."""
+        return compute_video_capture_warning(
+            streaming=self._video_streaming,
+            has_view3d_area=self._video_has_view3d_area,
+            last_frame_monotonic=self._last_video_frame_monotonic,
+            streaming_started_monotonic=self._video_streaming_started_monotonic,
+            now_monotonic=time.monotonic(),
+        )
 
     def push_captured_frame(self, context: Any) -> None:
         """Render the scene, read pixels, and push to the encoder.
@@ -2000,10 +2140,24 @@ class MotionStageService:
             timestamp_ns = time.time_ns()
             push_bgra = getattr(self.server, "push_video_frame_bgra", None)
             if self._video_pixel_format == "bgra" and callable(push_bgra):
-                push_bgra(frame_data, timestamp_ns)
+                from .capture import rgba_to_bgra
+
+                push_bgra(rgba_to_bgra(frame_data), timestamp_ns)
             else:
+                # Default path, and the fallback when a BGRA override was
+                # requested but this server build has no dedicated BGRA sink:
+                # push the capture buffer as-is via push_video_frame, which
+                # correctly matches its actual RGBA byte order (encode_rgba).
+                # Silently mislabeling BGRA-swapped bytes as RGBA (or vice
+                # versa) is exactly the red/blue channel corruption this fix
+                # removes.
                 self.server.push_video_frame(frame_data, timestamp_ns)
             self._last_video_push_ns = timestamp_ns
+            # Staleness reference for compute_video_capture_warning: stamped on
+            # EVERY successful push (not just the first) so a viewport that
+            # closes mid-stream re-arms the warning instead of the old
+            # ever-captured latch leaving it permanently disarmed.
+            self._last_video_frame_monotonic = time.monotonic()
         except Exception:
             LOGGER.debug("Failed to push video frame", exc_info=True)
 
@@ -2051,6 +2205,7 @@ class MotionStageService:
             video_peer_count=video_peer_count,
             video_status=video_status,
             video_last_frame_age_ms=video_last_frame_age_ms,
+            video_capture_warning=self.video_capture_warning(),
             last_event_time=self.last_event_time,
             last_metrics_refresh=self.last_metrics_refresh,
             last_metrics_error=self.last_metrics_error,

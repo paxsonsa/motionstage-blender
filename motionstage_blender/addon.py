@@ -698,6 +698,7 @@ def _state_payload(settings: MotionStageAddonState) -> dict[str, Any]:
             "video_streaming": snapshot.video_streaming,
             "video_peer_count": snapshot.video_peer_count,
             "video_last_frame_age_ms": snapshot.video_last_frame_age_ms,
+            "video_capture_warning": snapshot.video_capture_warning or "",
         },
         "sources": {
             "clients": [{"id": client_id, "name": name} for client_id, name, _desc in client_items],
@@ -1444,6 +1445,15 @@ def _live_update_timer() -> float:
         # continues even when no other state is changing.
         if SERVICE.video_streaming or applied_sample_count > 0 or catalog_changed or runtime_changed:
             _tag_ui_for_redraw()
+
+        # No-viewport blind spot: video capture only happens from a VIEW_3D
+        # POST_PIXEL draw handler, which never fires with no VIEW_3D area on
+        # screen. This timer keeps running regardless (it is not a draw
+        # handler), so it is the only place that can notice and report the
+        # blind spot instead of leaving video_status silently "configured"
+        # forever. Only bother scanning areas while actually streaming.
+        if SERVICE.video_streaming:
+            SERVICE.note_view3d_area_presence(_any_view3d_area_visible())
     except Exception:
         LOGGER.exception("Live update timer cycle failed")
 
@@ -1476,6 +1486,28 @@ def _tag_ui_for_redraw() -> None:
         for area in screen.areas:
             if area.type in {"VIEW_3D", "PROPERTIES"}:
                 area.tag_redraw()
+
+
+def _any_view3d_area_visible() -> bool:
+    """Whether at least one VIEW_3D area exists in any open window right now.
+
+    Used to feed the no-viewport video-capture blind-spot detector (see
+    service.compute_video_capture_warning): the POST_PIXEL draw handler that
+    performs capture never fires with no VIEW_3D area on screen, so this is
+    checked from the always-running main timer instead.
+    """
+    context = bpy.context
+    window_manager = getattr(context, "window_manager", None)
+    if window_manager is None:
+        return False
+    for window in window_manager.windows:
+        screen = window.screen
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type == "VIEW_3D":
+                return True
+    return False
 
 
 def _update_view_layer() -> None:
@@ -2498,6 +2530,7 @@ def _draw_main_header(
         grid.label(text=f"Mappings: {snapshot.mapping_count}")
 
     _draw_refresh_health_warning(layout, snapshot)
+    _draw_video_capture_warning(layout, snapshot)
 
     note = layout.column(align=True)
     note.scale_y = 0.85
@@ -2524,6 +2557,31 @@ def _draw_refresh_health_warning(
     warn_row = layout.row()
     warn_row.alert = True
     warn_row.label(text=warning, icon="ERROR")
+
+
+def _draw_video_capture_warning(
+    layout: bpy.types.UILayout,
+    snapshot: ServiceSnapshot,
+) -> None:
+    """Warning row for the no-VIEW_3D-viewport video-capture blind spot.
+
+    Drawn from ``_draw_main_header``, which is shared by BOTH
+    ``MOTIONSTAGE_PT_panel`` (the VIEW_3D N-panel) and
+    ``MOTIONSTAGE_PT_scene_panel`` (the Properties-editor Scene panel) — the
+    two panel classes actually registered in ``_CLASSES`` (the per-section
+    sub-panels below, including the Video Streaming one that used to carry
+    this same warning, are defined but never registered; see the comment
+    above ``_CLASSES``). The scenario this warning reports is exactly "zero
+    VIEW_3D areas are visible anywhere", so a copy that only lived in a
+    VIEW_3D-space panel could never be seen by the user it is meant to
+    inform. The Properties editor has no such requirement, so surfacing it
+    here as well keeps it visible regardless of viewport state.
+    """
+    if not snapshot.video_capture_warning:
+        return
+    warn_row = layout.row()
+    warn_row.alert = True
+    warn_row.label(text=snapshot.video_capture_warning, icon="ERROR")
 
 
 def _draw_status(
@@ -2759,6 +2817,12 @@ def _draw_video(
         layout.label(text=f"Viewers: {snapshot.video_peer_count}", icon="LINKED")
         if snapshot.video_last_frame_age_ms is not None:
             layout.label(text=f"Last Frame: {snapshot.video_last_frame_age_ms} ms ago")
+
+    if snapshot.video_capture_warning:
+        warning_box = layout.box()
+        warning_col = warning_box.column(align=True)
+        warning_col.label(text="No video frames are being captured:", icon="ERROR")
+        warning_col.label(text=snapshot.video_capture_warning)
 
 
 # ---------------------------------------------------------------------------
