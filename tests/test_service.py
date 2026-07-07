@@ -5,6 +5,8 @@ from pathlib import Path
 import time
 from uuid import UUID
 
+import pytest
+
 from motionstage_blender.delegate import MotionStageDelegate
 from motionstage_blender.models import RunMode
 from motionstage_blender.service import (
@@ -151,22 +153,89 @@ def _service(tmp_path: Path) -> MotionStageService:
 def test_service_lifecycle_and_mode_transitions(tmp_path: Path):
     service = _service(tmp_path)
     assert service.mode == RunMode.STOPPED
+    assert service.data_flow == "idle"
+    assert service.recording_state == "inactive"
 
-    service.set_live_mode()
+    service.set_data_flow(True)
     assert service.mode == RunMode.LIVE
+    assert service.data_flow == "live"
+    assert service.server.mode() == "live"
 
     service.start_recording("/tmp/take.cmtrk")
     assert service.mode == RunMode.RECORDING
+    assert service.recording_state == "recording"
+    assert service.data_flow == "live"
     assert service.server.recording.is_recording
 
     service.stop_recording()
     assert service.mode == RunMode.LIVE
+    assert service.recording_state == "inactive"
 
-    service.set_stopped_mode()
+    service.set_data_flow(False)
     assert service.mode == RunMode.STOPPED
+    assert service.data_flow == "idle"
+    assert service.server.mode() == "idle"
 
     service.stop()
     assert service.server is None
+    assert service.data_flow == "idle"
+
+
+def test_start_recording_requires_live_data_flow(tmp_path: Path):
+    """Record is the second mode axis: it must NOT auto-enable data flow."""
+    service = _service(tmp_path)
+    assert service.data_flow == "idle"
+
+    with pytest.raises(RuntimeError, match="data flow must be live"):
+        service.start_recording("/tmp/take.cmtrk")
+    assert not service.server.recording.is_recording
+    assert service.mode == RunMode.STOPPED
+
+
+def test_data_flow_idle_stops_active_recording(tmp_path: Path):
+    service = _service(tmp_path)
+    service.set_data_flow(True)
+    service.start_recording("/tmp/take.cmtrk")
+    assert service.server.recording.is_recording
+
+    service.set_data_flow(False)
+
+    assert not service.server.recording.is_recording
+    assert service.recording_state == "inactive"
+    assert service.mode == RunMode.STOPPED
+
+
+def test_set_data_flow_prefers_sdk_two_axis_setter_when_present(tmp_path: Path):
+    class TwoAxisServer(FakeServer):
+        def __init__(self, name: str = "motionstage"):
+            super().__init__(name=name)
+            self.data_flow_calls: list[str] = []
+
+        def set_data_flow(self, state: str) -> None:
+            self.data_flow_calls.append(state)
+
+    server = TwoAxisServer()
+    service = MotionStageService(server_factory=lambda **kwargs: server)
+    service.start(server_name="unit", scene_name="shot")
+
+    service.set_data_flow(True)
+    service.set_data_flow(False)
+
+    assert server.data_flow_calls == ["live", "idle"]
+    # The legacy set_mode fallback was not used.
+    assert server.mode() == "idle"
+
+
+def test_legacy_mode_wrappers_drive_the_data_flow_axis(tmp_path: Path):
+    service = _service(tmp_path)
+
+    service.set_live_mode()
+    assert service.data_flow == "live"
+    assert service.mode == RunMode.LIVE
+
+    service.set_stopped_mode()
+    assert service.data_flow == "idle"
+    assert service.mode == RunMode.STOPPED
 
 
 def test_mode_allowlist_roundtrip(tmp_path: Path):
@@ -328,41 +397,75 @@ def test_build_keyframe_plan_uses_relative_time_offsets():
     assert [point.frame for point in points] == [10, 22, 34]
 
 
-def test_refresh_sources_from_server_pulls_advertised_attributes():
+def _ipad_session_row() -> dict[str, object]:
+    return {
+        "device_id": "ipad-9",
+        "device_name": "iPad 9",
+        "advertised_attributes": ["demo.position"],
+        "state": "Active",
+        "session_id": "00000000-0000-0000-0000-000000000001",
+    }
+
+
+def test_client_event_is_enqueued_and_applied_on_main_thread_drain():
+    """Delegate callbacks (background thread) only enqueue; the catalog is
+    mutated exclusively when the main-thread timer drains the queues."""
     server = FakeServer()
-    server._sessions = [
-        {
-            "device_id": "ipad-9",
-            "device_name": "iPad 9",
-            "advertised_attributes": ["demo.position"],
-            "state": "Active",
-            "session_id": "00000000-0000-0000-0000-000000000001",
-        }
-    ]
+    server._sessions = [_ipad_session_row()]
     service = MotionStageService(server_factory=lambda **kwargs: server)
     service.start(server_name="unit", scene_name="shot")
+    revision_before = service.source_catalog_revision()
 
-    changed = service.refresh_sources_from_server()
-    assert changed is True
+    # Background-thread side: enqueue only, no state mutation yet.
+    service.capture_client_event(
+        {"kind": "upsert", "device_id": "ipad-9", "device_name": "iPad 9", "state": "Active"}
+    )
+    assert service.client_items() == []
+    assert service.source_catalog_revision() == revision_before
+
+    # Main-thread side: the drain applies the event.
+    result = service.apply_pending_server_events()
+    assert result.applied_events == 1
+    assert result.catalog_changed is True
     assert [item[0] for item in service.client_items()] == ["ipad-9"]
+    # Advertised outputs are enriched from the server's client catalog
+    # (join events carry identity only).
     assert [item[0] for item in service.source_output_items(client_id="ipad-9")] == [
         "ipad-9.demo.position"
     ]
+    # The catalog revision was bumped so cached enum items rebuild.
+    assert service.source_catalog_revision() > revision_before
+
+    # A second drain with no queued events changes nothing.
+    assert service.apply_pending_server_events().applied_events == 0
+
+
+def test_client_event_with_inline_advertised_attributes_needs_no_lookup():
+    server = FakeServer()
+    service = MotionStageService(server_factory=lambda **kwargs: server)
+    service.start(server_name="unit", scene_name="shot")
+
+    service.capture_client_event(
+        {
+            "kind": "upsert",
+            "device_id": "ipad-9",
+            "device_name": "iPad 9",
+            "advertised_attributes": ["demo.position"],
+        }
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.catalog_changed is True
+    assert [item[0] for item in service.source_output_items()] == ["ipad-9.demo.position"]
 
 
 def test_source_output_items_use_human_readable_labels():
     server = FakeServer()
-    server._sessions = [
-        {
-            "device_id": "ipad-9",
-            "device_name": "iPad 9",
-            "advertised_attributes": ["demo.position"],
-            "state": "Active",
-        }
-    ]
+    server._sessions = [_ipad_session_row()]
     service = MotionStageService(server_factory=lambda **kwargs: server)
     service.start(server_name="unit", scene_name="shot")
-    assert service.refresh_sources_from_server() is True
+    service.capture_client_event({"kind": "upsert", "device_id": "ipad-9", "device_name": "iPad 9"})
+    assert service.apply_pending_server_events().catalog_changed is True
 
     output_id, output_label, output_desc = service.source_output_items(client_id="ipad-9")[0]
     assert output_id == "ipad-9.demo.position"
@@ -370,42 +473,25 @@ def test_source_output_items_use_human_readable_labels():
     assert "(ipad-9)" in output_desc
 
 
-def test_poller_client_event_is_log_only_refresh_is_catalog_authority():
+def test_manual_resync_sources_rebuilds_catalog_from_sessions():
+    """resync_sources_from_server is the manual "Refresh Clients" recovery
+    path; the catalog is otherwise event-driven (no periodic sessions poll)."""
     server = FakeServer()
-    server._sessions = [
-        {
-            "device_id": "ipad-9",
-            "device_name": "iPad 9",
-            "advertised_attributes": ["demo.position"],
-            "state": "Active",
-        }
-    ]
+    server._sessions = [_ipad_session_row()]
     service = MotionStageService(server_factory=lambda **kwargs: server)
     service.start(server_name="unit", scene_name="shot")
 
-    # capture_client_event runs on the SDK poller's background thread and is now
-    # log-only: it must NOT mutate the catalog. A spurious "ghost" client event
-    # therefore cannot leak into the local catalog.
-    service.capture_client_event({"kind": "upsert", "device_id": "ghost-device"})
-    assert "ghost-device" not in [item[0] for item in service.client_items()]
-
-    # refresh_sources_from_server() is the single writer; it rebuilds the catalog
-    # from the authoritative server sessions on the Blender main thread.
-    assert service.refresh_sources_from_server() is True
+    assert service.resync_sources_from_server() is True
     assert [item[0] for item in service.client_items()] == ["ipad-9"]
     assert [item[0] for item in service.source_output_items()] == ["ipad-9.demo.position"]
 
+    # Unchanged catalog: no-op.
+    assert service.resync_sources_from_server() is False
 
-def test_refresh_sources_from_server_clears_mapping_source_for_disconnected_client(tmp_path: Path):
+
+def test_client_removed_event_clears_mapping_source_for_disconnected_client(tmp_path: Path):
     server = FakeServer()
-    server._sessions = [
-        {
-            "device_id": "ipad-9",
-            "device_name": "iPad 9",
-            "advertised_attributes": ["demo.position"],
-            "state": "Active",
-        }
-    ]
+    server._sessions = [_ipad_session_row()]
     service = MotionStageService(server_factory=lambda **kwargs: server)
     service.start(server_name="unit", scene_name="shot")
     service.sync_scene(
@@ -415,6 +501,9 @@ def test_refresh_sources_from_server_clears_mapping_source_for_disconnected_clie
             "objects": [],
         }
     )
+    service.capture_client_event({"kind": "upsert", "device_id": "ipad-9", "device_name": "iPad 9"})
+    assert service.apply_pending_server_events().catalog_changed is True
+
     mapping = service.add_mapping(
         source_output="demo.position",
         source_device="ipad-9",
@@ -425,11 +514,14 @@ def test_refresh_sources_from_server_clears_mapping_source_for_disconnected_clie
     )
     assert mapping.source_output == "ipad-9.demo.position"
 
-    assert service.refresh_sources_from_server() is True
-    assert [item[0] for item in service.client_items()] == ["ipad-9"]
-
     server._sessions = []
-    assert service.refresh_sources_from_server() is True
+    service.capture_client_event(
+        {"kind": "removed", "device_id": "ipad-9", "device_name": "iPad 9", "reason": "idle timeout"}
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.catalog_changed is True
+    assert service.client_items() == []
     updated = service.mappings[mapping.mapping_id]
     assert updated.source_output == ""
     assert updated.source_device is None
@@ -437,21 +529,61 @@ def test_refresh_sources_from_server_clears_mapping_source_for_disconnected_clie
     assert service.server.removed_ids
 
 
-def test_refresh_runtime_state_from_server_updates_mode_and_metrics():
+def test_mode_events_drive_the_two_axis_state():
     server = FakeServer()
     service = MotionStageService(server_factory=lambda **kwargs: server)
     service.start(server_name="unit", scene_name="shot")
     assert service.mode == RunMode.STOPPED
 
-    server._mode = "live"
-    server._metrics = (1, 0, 4, 8, 0, 32, 16)
-    assert service.refresh_runtime_state_from_server() is True
+    service.capture_mode_event(
+        {"type": "mode_changed", "mode": "live", "data_flow": "live", "recording": "inactive"}
+    )
+    result = service.apply_pending_server_events()
+    assert result.mode_changed is True
+    assert service.data_flow == "live"
+    assert service.recording_state == "inactive"
     assert service.mode == RunMode.LIVE
 
-    assert service.refresh_runtime_state_from_server() is False
+    # Same axes again: applied but no change reported.
+    service.capture_mode_event(
+        {"type": "mode_changed", "mode": "live", "data_flow": "live", "recording": "inactive"}
+    )
+    assert service.apply_pending_server_events().mode_changed is False
 
-    server._mode = "recording"
-    assert service.refresh_runtime_state_from_server() is True
+    service.capture_mode_event(
+        {"type": "mode_changed", "mode": "recording", "data_flow": "live", "recording": "recording"}
+    )
+    assert service.apply_pending_server_events().mode_changed is True
+    assert service.recording_state == "recording"
+    assert service.mode == RunMode.RECORDING
+
+    # Playback is a recording-axis state; it rides as LIVE for RunMode.
+    service.capture_mode_event(
+        {"type": "mode_changed", "mode": "playback", "data_flow": "live", "recording": "playback"}
+    )
+    assert service.apply_pending_server_events().mode_changed is True
+    assert service.recording_state == "playback"
+    assert service.mode == RunMode.LIVE
+
+    service.capture_mode_event(
+        {"type": "mode_changed", "mode": "idle", "data_flow": "idle", "recording": "inactive"}
+    )
+    assert service.apply_pending_server_events().mode_changed is True
+    assert service.data_flow == "idle"
+    assert service.mode == RunMode.STOPPED
+
+
+def test_legacy_mode_only_event_maps_onto_the_axes():
+    """The SDK pump's initial synthetic event carries only the composite
+    "mode" string; it must still land on both axes."""
+    server = FakeServer()
+    service = MotionStageService(server_factory=lambda **kwargs: server)
+    service.start(server_name="unit", scene_name="shot")
+
+    service.capture_mode_event({"type": "mode_changed", "mode": "recording", "initial": True})
+    assert service.apply_pending_server_events().mode_changed is True
+    assert service.data_flow == "live"
+    assert service.recording_state == "recording"
     assert service.mode == RunMode.RECORDING
 
 
@@ -544,7 +676,17 @@ def _service_with_advertising_device(
 ) -> MotionStageService:
     service = _service(tmp_path)
     service.server._sessions = sessions
-    service.refresh_sources_from_server()
+    # Catalog is event-driven: feed one upsert per session through the queue
+    # (advertised outputs are enriched from server.sessions()).
+    for session in sessions:
+        service.capture_client_event(
+            {
+                "kind": "upsert",
+                "device_id": session["device_id"],
+                "device_name": session.get("device_name") or session["device_id"],
+            }
+        )
+    service.apply_pending_server_events()
     return service
 
 
@@ -689,6 +831,479 @@ def test_create_default_mappings_does_not_duplicate_existing(tmp_path: Path):
         m for m in service.mappings.values() if m.target_attribute == "position"
     ]
     assert len(position_mappings) == 1
+
+
+# ---------------------------------------------------------------------------
+# Mapping / recording / snapshot event application (main-thread drain)
+# ---------------------------------------------------------------------------
+
+
+def _mapping_with_remote(service: MotionStageService):
+    mapping = service.add_mapping(
+        source_output="demo.position",
+        source_device="00000000-0000-0000-0000-000000000111",
+        target_object_id="00000000-0000-0000-0000-000000000222",
+        target_object_name="Camera",
+        target_attribute="position",
+        component_mask=(0, 1, 2),
+    )
+    assert mapping.remote_mapping_id == "00000000-0000-0000-0000-000000000123"
+    return mapping
+
+
+def test_remote_mapping_removed_event_unbinds_row_and_sets_sync_error(tmp_path: Path):
+    service = _service(tmp_path)
+    mapping = _mapping_with_remote(service)
+
+    service.capture_mapping_event(
+        {"type": "mapping_removed", "kind": "removed", "mapping_id": mapping.remote_mapping_id}
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.mappings_changed is True
+    updated = service.mappings[mapping.mapping_id]
+    # Intent survives; only the dead remote registration is cleared.
+    assert updated.remote_mapping_id is None
+    assert updated.source_output == mapping.source_output
+    assert "removed on server" in service.mapping_sync_errors[mapping.mapping_id]
+
+
+def test_remote_mapping_released_event_unbinds_row_with_reason(tmp_path: Path):
+    service = _service(tmp_path)
+    mapping = _mapping_with_remote(service)
+
+    service.capture_mapping_event(
+        {
+            "type": "mapping_released",
+            "kind": "released",
+            "mapping_id": mapping.remote_mapping_id,
+            "reason": "source disconnected",
+        }
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.mappings_changed is True
+    assert service.mappings[mapping.mapping_id].remote_mapping_id is None
+    assert "source disconnected" in service.mapping_sync_errors[mapping.mapping_id]
+
+
+def test_remote_mapping_created_event_adopts_matching_unbound_mapping(tmp_path: Path):
+    service = _service(tmp_path)
+    mapping = _mapping_with_remote(service)
+    # Simulate a lost registration (e.g. a released event already applied).
+    service.capture_mapping_event(
+        {"type": "mapping_removed", "kind": "removed", "mapping_id": mapping.remote_mapping_id}
+    )
+    service.apply_pending_server_events()
+    assert service.mappings[mapping.mapping_id].remote_mapping_id is None
+
+    # Another operator surface re-registers the same intent on the server.
+    service.capture_mapping_event(
+        {
+            "type": "mapping_created",
+            "kind": "created",
+            "mapping": {
+                "mapping_id": "00000000-0000-0000-0000-000000000456",
+                "source_device": "00000000-0000-0000-0000-000000000111",
+                "source_output": "00000000-0000-0000-0000-000000000111.demo.position",
+                "target_object": "00000000-0000-0000-0000-000000000222",
+                "target_attribute": "position",
+                "component_mask": [0, 1, 2],
+                "lock": False,
+            },
+        }
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.mappings_changed is True
+    updated = service.mappings[mapping.mapping_id]
+    assert updated.remote_mapping_id == "00000000-0000-0000-0000-000000000456"
+    assert mapping.mapping_id not in service.mapping_sync_errors
+
+
+def test_mapping_created_event_for_own_registration_is_a_noop(tmp_path: Path):
+    """The server echoes locally-created mappings back as events; a row that
+    already holds that remote id must not change (or flap sync state)."""
+    service = _service(tmp_path)
+    mapping = _mapping_with_remote(service)
+
+    service.capture_mapping_event(
+        {
+            "type": "mapping_created",
+            "kind": "created",
+            "mapping": {
+                "mapping_id": mapping.remote_mapping_id,
+                "source_device": "00000000-0000-0000-0000-000000000111",
+                "source_output": mapping.source_output,
+                "target_object": mapping.target_object_id,
+                "target_attribute": mapping.target_attribute,
+            },
+        }
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.mappings_changed is False
+    assert service.mappings[mapping.mapping_id].remote_mapping_id == mapping.remote_mapping_id
+
+
+def test_recording_events_update_recording_status(tmp_path: Path):
+    service = _service(tmp_path)
+    assert service.recording_status == ""
+
+    service.capture_recording_event(
+        {"type": "recording_started", "kind": "recording_started", "take_id": "t-1"}
+    )
+    result = service.apply_pending_server_events()
+    assert result.recording_changed is True
+    assert service.recording_status == "Recording"
+    assert service.snapshot().recording_status == "Recording"
+
+    service.capture_recording_event(
+        {"type": "recording_stopped", "kind": "recording_stopped", "take_id": "t-1", "frame_count": 42}
+    )
+    assert service.apply_pending_server_events().recording_changed is True
+    assert "42" in service.recording_status
+
+    service.capture_recording_event(
+        {"type": "playback_changed", "kind": "playback_changed", "state": "playing", "take_id": "t-1"}
+    )
+    assert service.apply_pending_server_events().recording_changed is True
+    assert service.recording_status == "Playback: playing"
+
+    service.capture_recording_event(
+        {"type": "playback_changed", "kind": "playback_changed", "state": "stopped", "take_id": "t-1"}
+    )
+    assert service.apply_pending_server_events().recording_changed is True
+    assert service.recording_status == ""
+
+
+def test_scene_snapshot_wholesale_initializes_catalog_mode_and_mappings(tmp_path: Path):
+    service = _service(tmp_path)
+    mapping = service.add_mapping(
+        source_output="demo.position",
+        source_device="ipad-9",
+        target_object_id="00000000-0000-0000-0000-000000000222",
+        target_object_name="Camera",
+        target_attribute="position",
+    )
+    assert mapping.remote_mapping_id is not None
+    service.server._sessions = [_ipad_session_row()]
+
+    service.capture_scene_snapshot(
+        {
+            "seq": 7,
+            "mode": "live",
+            "data_flow": "live",
+            "recording": "inactive",
+            "scenes": [],
+            # The registered device session plus the host (which must be
+            # excluded from the client catalog).
+            "sessions": [
+                {
+                    "session_id": "00000000-0000-0000-0000-00000000host",
+                    "device_id": "00000000-0000-0000-0000-000000000h0d",
+                    "device_name": "host",
+                    "roles": ["scene_author"],
+                    "is_host": True,
+                },
+                {
+                    "session_id": "00000000-0000-0000-0000-000000000001",
+                    "device_id": "ipad-9",
+                    "device_name": "iPad 9",
+                    "roles": ["motion_source"],
+                    "is_host": False,
+                },
+            ],
+            # The authoritative remote mapping set no longer contains the
+            # local mapping's registration.
+            "mappings": [],
+            "takes": [],
+            "playback": None,
+        }
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.catalog_changed is True
+    assert result.mode_changed is True
+    assert result.mappings_changed is True
+    assert [item[0] for item in service.client_items()] == ["ipad-9"]
+    # Advertised outputs enriched from server.sessions() (snapshot session
+    # rows carry identity only).
+    assert [item[0] for item in service.source_output_items()] == ["ipad-9.demo.position"]
+    assert service.data_flow == "live"
+    assert service.mode == RunMode.LIVE
+    assert service.mappings[mapping.mapping_id].remote_mapping_id is None
+    assert mapping.mapping_id in service.mapping_sync_errors
+
+
+def test_scene_snapshot_adopts_remote_mapping_matching_local_intent(tmp_path: Path):
+    service = _service(tmp_path)
+    mapping = service.add_mapping(
+        source_output="demo.position",
+        source_device="00000000-0000-0000-0000-000000000111",
+        target_object_id="00000000-0000-0000-0000-000000000222",
+        target_object_name="Camera",
+        target_attribute="position",
+    )
+    # Simulate a rehydrated mapping: intent without a live registration.
+    from dataclasses import replace as dc_replace
+
+    service.mappings[mapping.mapping_id] = dc_replace(mapping, remote_mapping_id=None)
+    service.mapping_sync_errors[mapping.mapping_id] = "stale"
+
+    service.capture_scene_snapshot(
+        {
+            "seq": 9,
+            "mode": "idle",
+            "data_flow": "idle",
+            "recording": "inactive",
+            "scenes": [],
+            # The mapping's source device is still connected, so its intent
+            # survives the disconnected-client sweep.
+            "sessions": [
+                {
+                    "session_id": "00000000-0000-0000-0000-000000000002",
+                    "device_id": "00000000-0000-0000-0000-000000000111",
+                    "device_name": "Tracker",
+                    "roles": ["motion_source"],
+                    "is_host": False,
+                }
+            ],
+            "mappings": [
+                {
+                    "mapping_id": "00000000-0000-0000-0000-000000000789",
+                    "source_device": "00000000-0000-0000-0000-000000000111",
+                    "source_output": "00000000-0000-0000-0000-000000000111.demo.position",
+                    "target_object": "00000000-0000-0000-0000-000000000222",
+                    "target_attribute": "position",
+                    "component_mask": None,
+                    "lock": False,
+                }
+            ],
+            "takes": [],
+            "playback": None,
+        }
+    )
+    result = service.apply_pending_server_events()
+
+    assert result.mappings_changed is True
+    updated = service.mappings[mapping.mapping_id]
+    assert updated.remote_mapping_id == "00000000-0000-0000-0000-000000000789"
+    assert mapping.mapping_id not in service.mapping_sync_errors
+
+
+# ---------------------------------------------------------------------------
+# Single ordered queue: true cross-kind arrival order (finding 1)
+# ---------------------------------------------------------------------------
+
+
+def test_single_queue_preserves_cross_kind_arrival_order(tmp_path: Path):
+    """A delta that arrived BEFORE a recovery snapshot must be applied before
+    it — never re-ordered after the snapshot and clobbered by older state.
+
+    Client A joins, then a wholesale snapshot resets the catalog to {B}, then
+    client C joins. In true arrival order the snapshot wipes A but not C, so the
+    final catalog is {B, C}. A per-domain drain (snapshots first) would wrongly
+    leave A in the catalog."""
+    service = _service(tmp_path)
+
+    service.capture_client_event(
+        {
+            "kind": "upsert",
+            "device_id": "A",
+            "device_name": "A",
+            "advertised_attributes": ["A.motion.position"],
+        }
+    )
+    service.capture_scene_snapshot(
+        {
+            "seq": 1,
+            "data_flow": "idle",
+            "recording": "inactive",
+            "sessions": [
+                {
+                    "session_id": "s-b",
+                    "device_id": "B",
+                    "device_name": "B",
+                    "is_host": False,
+                    "advertised_attributes": ["B.motion.position"],
+                }
+            ],
+            "mappings": [],
+        }
+    )
+    service.capture_client_event(
+        {
+            "kind": "upsert",
+            "device_id": "C",
+            "device_name": "C",
+            "advertised_attributes": ["C.motion.position"],
+        }
+    )
+
+    service.apply_pending_server_events()
+
+    ids = {item[0] for item in service.client_items()}
+    assert ids == {"B", "C"}
+
+
+# ---------------------------------------------------------------------------
+# start() clears queues BEFORE the pump can enqueue (finding 2)
+# ---------------------------------------------------------------------------
+
+
+class SnapshotOnStartServer(FakeServer):
+    """FakeServer whose start() emits an initial snapshot via the bound
+    delegate, exactly as the real SDK pump does the moment start() runs."""
+
+    def start(self) -> str:
+        endpoint = super().start()
+        if self.delegate is not None:
+            self.delegate.on_scene_snapshot(
+                {
+                    "seq": 1,
+                    "data_flow": "idle",
+                    "recording": "inactive",
+                    "sessions": [
+                        {
+                            "session_id": "s-1",
+                            "device_id": "ipad-9",
+                            "device_name": "iPad 9",
+                            "is_host": False,
+                            "advertised_attributes": ["ipad-9.motion.position"],
+                        }
+                    ],
+                    "mappings": [],
+                }
+            )
+        return endpoint
+
+
+def test_start_does_not_wipe_initial_snapshot():
+    server = SnapshotOnStartServer()
+    service = MotionStageService(server_factory=lambda **kwargs: server)
+    delegate = MotionStageDelegate(service)
+    service.attach_delegate(delegate)
+
+    service.start(server_name="unit", scene_name="shot")
+
+    # The initial snapshot emitted during start() survived the sync-state
+    # reset (which now runs BEFORE the pump can enqueue).
+    result = service.apply_pending_server_events()
+    assert result.applied_events >= 1
+    assert [item[0] for item in service.client_items()] == ["ipad-9"]
+
+
+# ---------------------------------------------------------------------------
+# Stale snapshot must not unbind a freshly reregistered mapping (finding 3)
+# ---------------------------------------------------------------------------
+
+
+def test_stale_snapshot_does_not_unbind_freshly_reregistered_mapping(tmp_path: Path):
+    service = _service(tmp_path)
+    service.rehydrate_mappings(
+        [
+            {
+                "mapping_id": "m-1",
+                "source_output": "ipad-9.motion.position",
+                "source_device": "ipad-9",
+                "target_object_id": "00000000-0000-0000-0000-000000000222",
+                "target_object_name": "Camera",
+                "target_attribute": "position",
+                "component_mask": "0,1,2",
+            }
+        ]
+    )
+
+    # A snapshot with EMPTY mappings is received (enqueued) first — it was
+    # produced by the server before the local reregister below.
+    service.capture_scene_snapshot(
+        {
+            "seq": 3,
+            "data_flow": "idle",
+            "recording": "inactive",
+            "sessions": [
+                {
+                    "session_id": "s-1",
+                    "device_id": "ipad-9",
+                    "device_name": "iPad 9",
+                    "is_host": False,
+                    "advertised_attributes": ["ipad-9.motion.position"],
+                }
+            ],
+            "mappings": [],
+        }
+    )
+
+    # ...then we locally reregister, binding a fresh remote id AFTER the
+    # snapshot was received.
+    registered, failures = service.reregister_unbound_mappings()
+    assert registered == 1 and failures == {}
+    assert service.mappings["m-1"].remote_mapping_id is not None
+
+    service.apply_pending_server_events()
+
+    # The stale snapshot must NOT unbind the fresh registration or stamp an error.
+    assert service.mappings["m-1"].remote_mapping_id is not None
+    assert "m-1" not in service.mapping_sync_errors
+
+
+# ---------------------------------------------------------------------------
+# Overflow flags a resync instead of silently dropping events (finding 5)
+# ---------------------------------------------------------------------------
+
+
+def test_server_event_queue_overflow_triggers_resync(tmp_path: Path):
+    from motionstage_blender.service import PENDING_SERVER_EVENTS_MAXLEN
+
+    server = FakeServer()
+    server._sessions = [_ipad_session_row()]
+    service = MotionStageService(server_factory=lambda **kwargs: server)
+    service.start(server_name="unit", scene_name="shot")
+
+    for _ in range(PENDING_SERVER_EVENTS_MAXLEN + 5):
+        service.capture_mode_event({"type": "mode_changed", "mode": "idle"})
+
+    assert service._pending_events_overflow is True
+
+    result = service.apply_pending_server_events()
+
+    # The overflow was noticed and a one-shot resync rebuilt the catalog.
+    assert service._overflow_resync_count == 1
+    assert service._pending_events_overflow is False
+    assert result.catalog_changed is True
+    assert [item[0] for item in service.client_items()] == ["ipad-9"]
+
+
+# ---------------------------------------------------------------------------
+# Host / closed / unknown client events never enter the catalog (finding 6)
+# ---------------------------------------------------------------------------
+
+
+def test_client_event_ignores_host_closed_and_unknown_kinds(tmp_path: Path):
+    service = _service(tmp_path)
+
+    service.capture_client_event(
+        {"kind": "upsert", "device_id": "host-d", "device_name": "Host", "is_host": True}
+    )
+    service.capture_client_event(
+        {
+            "kind": "upsert",
+            "device_id": "closed-d",
+            "device_name": "Closed",
+            "state": "closed",
+            "advertised_attributes": ["closed-d.motion.position"],
+        }
+    )
+    service.capture_client_event(
+        {"kind": "some_unknown_kind", "device_id": "ghost", "device_name": "Ghost"}
+    )
+
+    result = service.apply_pending_server_events()
+
+    assert result.applied_events == 3
+    assert result.catalog_changed is False
+    assert service.client_items() == []
 
 
 @dataclass

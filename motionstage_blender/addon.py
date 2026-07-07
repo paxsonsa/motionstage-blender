@@ -60,10 +60,12 @@ SERVICE.attach_delegate(DELEGATE)
 _TIMER_INTERVAL_SECONDS = 1.0 / 120.0          # active tick (Live/Recording): drain motion fast
 _TIMER_INTERVAL_STREAMING_S = 1.0 / 30.0       # idle + video streaming: keep the viewport redrawing
 _TIMER_INTERVAL_IDLE_S = 1.0 / 15.0            # idle: only catch mode/catalog changes
-_SOURCES_POLL_INTERVAL_S = 1.0                 # re-poll client/source catalog (changes on connect/disconnect)
-_RUNTIME_POLL_INTERVAL_S = 0.25                # re-poll mode + metrics
-_last_sources_poll_time: float = 0.0
-_last_runtime_poll_time: float = 0.0
+# Catalog / mode / mapping / recording state is EVENT-DRIVEN: the SDK drain
+# thread enqueues delegate payloads and the timer applies them each tick via
+# SERVICE.apply_pending_server_events(). Only metrics — which have no events —
+# are still polled, at a low rate (also the connection-health heartbeat).
+_METRICS_POLL_INTERVAL_S = 1.0
+_last_metrics_poll_time: float = 0.0
 _TAKE_PATTERN = re.compile(r"^(?P<base>.+?)_(?P<take>\d+)$")
 _LAST_SOURCE_CATALOG_REVISION = -1
 _LAST_LOGGED_STATE_SIGNATURE: str | None = None
@@ -687,6 +689,8 @@ def _state_payload(settings: MotionStageAddonState) -> dict[str, Any]:
             "connected": snapshot.is_connected,
             "endpoint": snapshot.endpoint or "",
             "mode": snapshot.mode.value,
+            "data_flow": snapshot.data_flow,
+            "recording_state": snapshot.recording_state,
             "mapping_count": snapshot.mapping_count,
             "sample_count": snapshot.sample_count,
             "loaded_run_name": snapshot.loaded_run_name or "",
@@ -1360,7 +1364,7 @@ def _bake_take_to_timeline(
 
 def _live_update_timer() -> float:
     global _LAST_SOURCE_CATALOG_REVISION, _LAST_LIVE_APPLY_MODE, _last_scene_state_log_time
-    global _last_sources_poll_time, _last_runtime_poll_time
+    global _last_metrics_poll_time
 
     try:
         if SERVICE.server is None:
@@ -1401,25 +1405,27 @@ def _live_update_timer() -> float:
         if applied_sample_count > 0:
             _update_view_layer()
 
-        # Re-poll the client/source catalog at a low rate -- it only changes on
-        # connect/disconnect, so polling it every tick burns CPU for nothing.
-        catalog_changed = False
-        if now - _last_sources_poll_time >= _SOURCES_POLL_INTERVAL_S:
-            _last_sources_poll_time = now
-            catalog_changed = SERVICE.refresh_sources_from_server()
+        # Apply queued server events (scene snapshots + client/mapping/mode/
+        # recording deltas) on this main thread — the SDK drain thread only
+        # enqueues them. This replaces the old catalog/mode polling.
+        event_result = SERVICE.apply_pending_server_events()
+        catalog_changed = event_result.catalog_changed
         current_revision = SERVICE.source_catalog_revision()
         if current_revision != _LAST_SOURCE_CATALOG_REVISION:
             _LAST_SOURCE_CATALOG_REVISION = current_revision
             catalog_changed = True
 
-        # Re-poll mode + metrics at a modest rate. User-driven mode changes are
-        # already reflected immediately via the optimistic local write, so this
-        # poll only needs to catch externally-driven changes.
+        # Metrics have no events; poll them at a low rate. The successful poll
+        # doubles as the connection-health heartbeat while events are quiet.
         settings = _state_or_none(bpy.context)
-        runtime_changed = False
-        if now - _last_runtime_poll_time >= _RUNTIME_POLL_INTERVAL_S:
-            _last_runtime_poll_time = now
-            runtime_changed = SERVICE.refresh_runtime_state_from_server()
+        runtime_changed = (
+            event_result.mode_changed
+            or event_result.mappings_changed
+            or event_result.recording_changed
+        )
+        if now - _last_metrics_poll_time >= _METRICS_POLL_INTERVAL_S:
+            _last_metrics_poll_time = now
+            SERVICE.refresh_metrics_from_server()
         if SERVICE.mode != _LAST_LIVE_APPLY_MODE:
             _clear_live_rotation_calibrations(
                 f"mode changed {_LAST_LIVE_APPLY_MODE.value if _LAST_LIVE_APPLY_MODE else '<none>'} -> {SERVICE.mode.value}"
@@ -1753,22 +1759,23 @@ class MOTIONSTAGE_OT_commit_object_baseline(Operator):
         return {"FINISHED"}
 
 
-class MOTIONSTAGE_OT_toggle_live(Operator):
-    bl_idname = "motionstage.toggle_live"
-    bl_label = "Toggle Live"
+class MOTIONSTAGE_OT_toggle_data_flow(Operator):
+    """Flip the data-flow axis (idle <-> live). Dropping to idle stops an
+    active recording (data flow is a precondition of recording)."""
+
+    bl_idname = "motionstage.toggle_data_flow"
+    bl_label = "Toggle Data Flow"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = _state(context)
         snapshot = SERVICE.snapshot()
         try:
-            if snapshot.mode == RunMode.STOPPED:
-                SERVICE.set_live_mode()
-                self.report({"INFO"}, "Mode set to Live")
+            if snapshot.data_flow == "live":
+                SERVICE.set_data_flow(False)
+                self.report({"INFO"}, "Data flow set to Idle")
             else:
-                if snapshot.mode == RunMode.RECORDING:
-                    SERVICE.stop_recording()
-                SERVICE.set_stopped_mode()
-                self.report({"INFO"}, "Mode set to Stopped")
+                SERVICE.set_data_flow(True)
+                self.report({"INFO"}, "Data flow set to Live")
         except Exception as err:
             self.report({"ERROR"}, str(err))
             return {"CANCELLED"}
@@ -1779,12 +1786,12 @@ class MOTIONSTAGE_OT_toggle_live(Operator):
 
 class MOTIONSTAGE_OT_set_live(Operator):
     bl_idname = "motionstage.set_live"
-    bl_label = "Set Live"
+    bl_label = "Set Data Flow Live"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = _state(context)
         try:
-            SERVICE.set_live_mode()
+            SERVICE.set_data_flow(True)
         except Exception as err:
             self.report({"ERROR"}, str(err))
             return {"CANCELLED"}
@@ -1794,12 +1801,12 @@ class MOTIONSTAGE_OT_set_live(Operator):
 
 class MOTIONSTAGE_OT_set_stopped(Operator):
     bl_idname = "motionstage.set_stopped"
-    bl_label = "Set Stopped"
+    bl_label = "Set Data Flow Idle"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = _state(context)
         try:
-            SERVICE.set_stopped_mode()
+            SERVICE.set_data_flow(False)
         except Exception as err:
             self.report({"ERROR"}, str(err))
             return {"CANCELLED"}
@@ -1808,6 +1815,9 @@ class MOTIONSTAGE_OT_set_stopped(Operator):
 
 
 class MOTIONSTAGE_OT_toggle_recording(Operator):
+    """Flip the recording axis. Requires data flow to be live — the UI
+    disables this control while idle instead of auto-enabling data flow."""
+
     bl_idname = "motionstage.toggle_recording"
     bl_label = "Toggle Recording"
 
@@ -1815,13 +1825,17 @@ class MOTIONSTAGE_OT_toggle_recording(Operator):
         settings = _state(context)
         snapshot = SERVICE.snapshot()
         try:
-            if snapshot.mode == RunMode.RECORDING:
+            if snapshot.recording_state == "recording":
                 recording_path = SERVICE.stop_recording()
                 if settings.auto_increment_take:
                     _increment_take(settings)
                 _sync_state(settings)
                 self.report({"INFO"}, f"Recording stopped: {recording_path or 'unknown path'}")
                 return {"FINISHED"}
+
+            if snapshot.data_flow != "live":
+                self.report({"ERROR"}, "Set Data Flow to Live before recording")
+                return {"CANCELLED"}
 
             recording_path = _resolve_recording_path(context, settings)
             SERVICE.start_recording(recording_path)
@@ -1841,6 +1855,9 @@ class MOTIONSTAGE_OT_record_start(Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = _state(context)
+        if SERVICE.snapshot().data_flow != "live":
+            self.report({"ERROR"}, "Set Data Flow to Live before recording")
+            return {"CANCELLED"}
         recording_path = _resolve_recording_path(context, settings)
         try:
             SERVICE.start_recording(recording_path)
@@ -2121,7 +2138,9 @@ class MOTIONSTAGE_OT_refresh_sources(Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         global _LAST_SOURCE_CATALOG_REVISION
-        SERVICE.refresh_sources_from_server()
+        # Manual one-shot resync (recovery affordance); the catalog is
+        # otherwise maintained by client events + scene snapshots.
+        SERVICE.resync_sources_from_server()
         _LAST_SOURCE_CATALOG_REVISION = SERVICE.source_catalog_revision()
         settings = _state_or_none(context)
         if settings is not None:
@@ -2472,7 +2491,9 @@ def _draw_main_header(
     )
     if snapshot.is_connected:
         grid.label(text=f"Endpoint: {snapshot.endpoint or 'n/a'}")
-        grid.label(text=f"Mode: {snapshot.mode.value}")
+        grid.label(text=f"Data Flow: {snapshot.data_flow} · Recording: {snapshot.recording_state}")
+        if snapshot.recording_state == "playback":
+            grid.label(text=snapshot.recording_status or "Playback", icon="PLAY")
         grid.label(text=f"Clients: {len(SERVICE.client_items())}")
         grid.label(text=f"Mappings: {snapshot.mapping_count}")
 
@@ -2488,14 +2509,15 @@ def _draw_refresh_health_warning(
     layout: bpy.types.UILayout,
     snapshot: ServiceSnapshot,
 ) -> None:
-    """Warning row when the running server stops answering refresh polls."""
+    """Warning row when no server activity (events or metrics polls) lands."""
     warning = refresh_health_warning(
         is_connected=snapshot.is_connected,
-        last_sources_refresh=snapshot.last_sources_refresh,
-        last_sources_error=snapshot.last_sources_error,
-        last_runtime_refresh=snapshot.last_runtime_refresh,
-        last_runtime_error=snapshot.last_runtime_error,
+        last_event_time=snapshot.last_event_time,
+        last_metrics_refresh=snapshot.last_metrics_refresh,
+        last_metrics_error=snapshot.last_metrics_error,
         now_monotonic=time.monotonic(),
+        connected_since=snapshot.connected_since,
+        pump_alive=snapshot.pump_alive,
     )
     if warning is None:
         return
@@ -2515,7 +2537,7 @@ def _draw_status(
     col.label(text=f"Status: {'Connected' if snapshot.is_connected else 'Disconnected'}", icon=status_icon)
     _draw_refresh_health_warning(col, snapshot)
     col.label(text=f"Endpoint: {snapshot.endpoint or 'n/a'}")
-    col.label(text=f"Mode: {snapshot.mode.value}")
+    col.label(text=f"Data Flow: {snapshot.data_flow} · Recording: {snapshot.recording_state}")
     col.separator()
     col.label(text=f"Mappings: {snapshot.mapping_count}")
     col.label(text=f"Samples: {snapshot.sample_count}")
@@ -2534,15 +2556,22 @@ def _draw_mode_and_recording(
     settings: MotionStageAddonState,
     snapshot: ServiceSnapshot,
 ) -> None:
+    """Two-axis mode controls: a Data Flow toggle (idle <-> live) and a Record
+    toggle that requires live data flow (disabled — not auto-enabled — while
+    idle), plus a read-only Playback indicator."""
     layout.enabled = snapshot.is_connected
     take_name = _current_take_name(settings)
+    data_flow_live = snapshot.data_flow == "live"
+    is_recording = snapshot.recording_state == "recording"
+    is_playback = snapshot.recording_state == "playback"
 
-    live_row = layout.row(align=True)
-    live_row.alert = snapshot.mode != RunMode.STOPPED
-    live_row.operator(
-        "motionstage.toggle_live",
-        text="Set Stopped" if snapshot.mode != RunMode.STOPPED else "Set Live",
-        icon="PAUSE" if snapshot.mode != RunMode.STOPPED else "REC",
+    flow_row = layout.row(align=True)
+    flow_row.alert = data_flow_live
+    flow_row.operator(
+        "motionstage.toggle_data_flow",
+        text="Data Flow: Live" if data_flow_live else "Data Flow: Idle",
+        icon="PAUSE" if data_flow_live else "PLAY",
+        depress=data_flow_live,
     )
 
     layout.prop(settings, "recording_path_mode")
@@ -2559,14 +2588,25 @@ def _draw_mode_and_recording(
     layout.label(text=f"Take: {take_name}")
 
     record_row = layout.row(align=True)
-    record_row.alert = snapshot.mode == RunMode.RECORDING
+    # Recording requires live data flow; disable rather than auto-enable.
+    record_row.enabled = data_flow_live and not is_playback
+    record_row.alert = is_recording
     record_row.operator(
         "motionstage.toggle_recording",
-        text="Stop Recording" if snapshot.mode == RunMode.RECORDING else f"Record ({take_name})",
-        icon="SNAP_FACE" if snapshot.mode == RunMode.RECORDING else "REC",
+        text="Stop Recording" if is_recording else f"Record ({take_name})",
+        icon="SNAP_FACE" if is_recording else "REC",
+        depress=is_recording,
     )
+    if not data_flow_live:
+        layout.label(text="Set Data Flow to Live to enable recording", icon="INFO")
 
-    layout.label(text=f"Current Mode: {snapshot.mode.value}")
+    if is_playback:
+        playback_row = layout.row()
+        playback_row.label(text=snapshot.recording_status or "Playback", icon="PLAY")
+
+    layout.label(
+        text=f"Data Flow: {snapshot.data_flow} · Recording: {snapshot.recording_state}"
+    )
 
 
 def _draw_mappings(

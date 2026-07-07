@@ -43,14 +43,38 @@ class ServiceSnapshot:
     mapping_count: int
     sample_count: int
     loaded_run_name: str | None
+    data_flow: str = "idle"
+    recording_state: str = "inactive"
+    recording_status: str = ""
     video_streaming: bool = False
     video_peer_count: int = 0
     video_status: str = "unavailable"
     video_last_frame_age_ms: int | None = None
-    last_sources_refresh: float | None = None
-    last_sources_error: str | None = None
-    last_runtime_refresh: float | None = None
-    last_runtime_error: str | None = None
+    last_event_time: float | None = None
+    last_metrics_refresh: float | None = None
+    last_metrics_error: str | None = None
+    connected_since: float | None = None
+    pump_alive: bool | None = None
+
+
+@dataclass
+class ServerEventApplication:
+    """Outcome of one main-thread drain of the queued server events."""
+
+    applied_events: int = 0
+    catalog_changed: bool = False
+    mode_changed: bool = False
+    mappings_changed: bool = False
+    recording_changed: bool = False
+
+    @property
+    def any_changed(self) -> bool:
+        return bool(
+            self.catalog_changed
+            or self.mode_changed
+            or self.mappings_changed
+            or self.recording_changed
+        )
 
 
 VIDEO_STATUS_UNAVAILABLE = "unavailable"
@@ -58,70 +82,108 @@ VIDEO_STATUS_CONFIGURED = "configured"
 VIDEO_STATUS_STREAMING = "streaming"
 VIDEO_STREAM_ACTIVITY_WINDOW_NS = 2_000_000_000
 
-# Runtime state (mode + metrics) is polled every ~0.25s; if no runtime refresh
-# has succeeded for this long the connection is considered unhealthy and the
-# UI shows a warning row.
-REFRESH_STALE_AFTER_S = 2.0
-# The source/client catalog is polled every ~1.0s (it only changes on
-# connect/disconnect), so it gets a proportionally longer staleness budget.
-SOURCES_STALE_AFTER_S = 3.0
+# The control plane is event-driven: server state changes arrive as delegate
+# callbacks (drained on the SDK's background thread, applied by the main-thread
+# timer). Only metrics — which have no events — are still polled, at ~1 Hz.
+# Connection health is therefore "recent activity": healthy while EITHER an
+# event was applied recently OR the metrics poll keeps succeeding. The warning
+# fires on a standing metrics error, or when no activity at all lands within
+# this budget.
+ACTIVITY_STALE_AFTER_S = 3.0
 
+# Bounded size of the single ordered server-event queue. Generous headroom for
+# a burst between two main-thread drains; hitting it flags an overflow resync
+# rather than silently dropping the oldest event.
+PENDING_SERVER_EVENTS_MAXLEN = 1024
 
-def _poller_health_warning(
-    label: str,
-    last_refresh: float | None,
-    last_error: str | None,
-    now_monotonic: float,
-    stale_after_s: float,
-) -> str | None:
-    if last_error:
-        return f"{label} refresh failing: {last_error}"
-    if last_refresh is None:
-        # Not polled yet (just started); persistent failure sets last_error.
-        return None
-    age = now_monotonic - last_refresh
-    if age > stale_after_s:
-        return f"{label} not responding ({age:.1f}s since last refresh)"
-    return None
+# The SDK's event pump emits an initial scene snapshot at start, so at least
+# one event lands within moments of a live connection. If none has EVER arrived
+# this long after connecting, the drain thread is presumed frozen/dead even
+# though the (independent) metrics poll may keep succeeding.
+PUMP_STARTUP_GRACE_S = 5.0
+
+# Composite server mode axes ({data_flow} x {recording}).
+DATA_FLOW_IDLE = "idle"
+DATA_FLOW_LIVE = "live"
+RECORDING_INACTIVE = "inactive"
+RECORDING_ACTIVE = "recording"
+RECORDING_PLAYBACK = "playback"
+
+_DATA_FLOW_VALUES = {DATA_FLOW_IDLE, DATA_FLOW_LIVE}
+_RECORDING_VALUES = {RECORDING_INACTIVE, RECORDING_ACTIVE, RECORDING_PLAYBACK}
+
+# Legacy composite mode string -> (data_flow, recording) axes. Emitted by
+# older payloads that predate the explicit two-axis fields.
+_LEGACY_MODE_AXES: dict[str, tuple[str, str]] = {
+    "idle": (DATA_FLOW_IDLE, RECORDING_INACTIVE),
+    "stopped": (DATA_FLOW_IDLE, RECORDING_INACTIVE),
+    "stop": (DATA_FLOW_IDLE, RECORDING_INACTIVE),
+    "live": (DATA_FLOW_LIVE, RECORDING_INACTIVE),
+    "recording": (DATA_FLOW_LIVE, RECORDING_ACTIVE),
+    "record": (DATA_FLOW_LIVE, RECORDING_ACTIVE),
+    "playback": (DATA_FLOW_LIVE, RECORDING_PLAYBACK),
+    "play": (DATA_FLOW_LIVE, RECORDING_PLAYBACK),
+}
 
 
 def refresh_health_warning(
     is_connected: bool,
-    last_sources_refresh: float | None,
-    last_sources_error: str | None,
-    last_runtime_refresh: float | None,
-    last_runtime_error: str | None,
+    last_event_time: float | None,
+    last_metrics_refresh: float | None,
+    last_metrics_error: str | None,
     now_monotonic: float,
-    sources_stale_after_s: float = SOURCES_STALE_AFTER_S,
-    runtime_stale_after_s: float = REFRESH_STALE_AFTER_S,
+    connected_since: float | None = None,
+    pump_alive: bool | None = None,
+    stale_after_s: float = ACTIVITY_STALE_AFTER_S,
+    pump_startup_grace_s: float = PUMP_STARTUP_GRACE_S,
 ) -> str | None:
     """Human-readable connection-health warning, or None when healthy.
 
-    The sources poller (~1.0s) and runtime poller (~0.25s) each track their own
-    error slot and last-success timestamp; the warning fires when EITHER has a
-    standing error or has gone stale, so a persistent sources-only failure is
-    not masked by succeeding runtime polls (and vice versa). bpy-free so the
-    staleness/error policy is unit-testable; the panel draw code passes
-    snapshot fields plus time.monotonic().
+    Event-driven semantics: events only fire when server state changes, so a
+    quiet event plane is NOT unhealthy by itself — the ~1 Hz metrics poll acts
+    as the liveness heartbeat. The warning fires when the metrics poll has a
+    standing error, or when neither an event was applied nor a metrics poll
+    succeeded within the staleness budget. bpy-free so the policy is
+    unit-testable; the panel draw code passes snapshot fields plus
+    time.monotonic().
+
+    The metrics poll runs on the main thread and succeeds regardless of the
+    SDK's background event-drain thread, so it is NOT a heartbeat for a frozen
+    event pump. Two independent signals catch a dead pump:
+
+    * ``pump_alive`` — a direct liveness probe of the SDK drain thread (True/
+      False when determinable, None when the SDK exposes no signal); False
+      while connected is an immediate warning.
+    * the startup guard — the pump emits an initial snapshot on connect, so if
+      ``connected_since`` is known and NO event has EVER been applied within
+      ``pump_startup_grace_s`` of connecting, the pump is presumed frozen even
+      while metrics keep polling.
     """
     if not is_connected:
         return None
-    runtime_warning = _poller_health_warning(
-        "Runtime",
-        last_runtime_refresh,
-        last_runtime_error,
-        now_monotonic,
-        runtime_stale_after_s,
-    )
-    if runtime_warning:
-        return runtime_warning
-    return _poller_health_warning(
-        "Sources",
-        last_sources_refresh,
-        last_sources_error,
-        now_monotonic,
-        sources_stale_after_s,
-    )
+    if pump_alive is False:
+        return "Server event pump not running (control-plane updates frozen)"
+    if last_metrics_error:
+        return f"Metrics poll failing: {last_metrics_error}"
+    if (
+        last_event_time is None
+        and connected_since is not None
+        and (now_monotonic - connected_since) > pump_startup_grace_s
+    ):
+        return "No server events since connect (event pump may be frozen)"
+    activity_times = [
+        timestamp
+        for timestamp in (last_event_time, last_metrics_refresh)
+        if timestamp is not None
+    ]
+    if not activity_times:
+        # Nothing drained or polled yet (just started); a persistent metrics
+        # failure sets last_metrics_error instead.
+        return None
+    age = now_monotonic - max(activity_times)
+    if age > stale_after_s:
+        return f"Server not responding ({age:.1f}s since last event or metrics poll)"
+    return None
 
 
 def mapping_from_persisted_row(row: dict[str, Any]) -> MappingDefinition | None:
@@ -233,7 +295,14 @@ class MotionStageService:
 
         self.server: Any | None = None
         self.delegate: Any | None = None
+        # Composite server mode: two axes plus the derived legacy RunMode kept
+        # for the sample-apply / timer-cadence paths (playback rides as LIVE).
         self.mode: RunMode = RunMode.STOPPED
+        self.data_flow: str = DATA_FLOW_IDLE
+        self.recording_state: str = RECORDING_INACTIVE
+        # Human-readable transport status from recording events ("Recording",
+        # "Playback: playing", ...); empty when idle.
+        self.recording_status: str = ""
         self.endpoint: str | None = None
         self.scene_id: str | None = None
         self.source_device: UUID = source_device_factory()
@@ -255,15 +324,51 @@ class MotionStageService:
         self._last_metrics: tuple[int, int, int, int, int, int, int] | None = None
         self._seen_attribute_batches: bool = False
 
-        # Connection health, tracked per poller: monotonic timestamp of the
-        # last successful poll and the last poll error (None while healthy) for
-        # the sources poller (refresh_sources_from_server) and the runtime
-        # poller (refresh_runtime_state_from_server). Written only by the
-        # main-thread refresh_* methods (single-writer discipline).
-        self.last_sources_refresh: float | None = None
-        self.last_sources_error: str | None = None
-        self.last_runtime_refresh: float | None = None
-        self.last_runtime_error: str | None = None
+        # Server events arrive on the SDK's background drain thread; the
+        # delegate ONLY enqueues them here (single-writer rule: addon state is
+        # mutated exclusively by the main-thread timer, which applies these
+        # queues via apply_pending_server_events). deque append/popleft are
+        # atomic, so no extra locking is needed.
+        #
+        # ONE ordered queue for every control-plane server event, tagged with
+        # its kind and stamped with a local receive time. A single queue is
+        # load-bearing for correctness: draining preserves true cross-kind
+        # ARRIVAL ORDER, so a delta that arrived before a recovery snapshot is
+        # applied before it (and does not get clobbered by the older snapshot).
+        # Entries are (kind, payload, recv_monotonic).
+        self._pending_server_events: deque[tuple[str, dict[str, Any], float]] = deque(
+            maxlen=PENDING_SERVER_EVENTS_MAXLEN
+        )
+        # Set on the drain thread when the bounded queue is full and the oldest
+        # event is about to be evicted. A poll-free design cannot silently drop
+        # events (permanent divergence), so the next main-thread drain requests
+        # a fresh resync to rebuild state wholesale.
+        self._pending_events_overflow: bool = False
+        # Count of resyncs triggered by queue overflow (diagnostics / tests).
+        self._overflow_resync_count: int = 0
+        # Highest snapshot seq applied so far (when the SDK stamps a seq on
+        # snapshots); used to ignore stale deltas that predate a wholesale
+        # reset. None until the first seq-bearing snapshot is applied.
+        self._last_applied_snapshot_seq: int | None = None
+        # Local monotonic time each mapping's CURRENT remote registration was
+        # bound. A snapshot received BEFORE a mapping was (re)bound is stale
+        # relative to that registration and must not unbind it (see
+        # _reconcile_remote_mappings).
+        self._mapping_bound_at: dict[str, float] = {}
+        # Client-event kinds we have already warned about (log-once).
+        self._logged_unknown_client_kinds: set[str] = set()
+
+        # Connection health: monotonic timestamp of the last APPLIED server
+        # event (set by the main-thread drain) and of the last successful
+        # metrics poll (metrics have no events, so the ~1 Hz poll doubles as
+        # the liveness heartbeat), plus the standing metrics-poll error (None
+        # while healthy). Written only on the main thread (single-writer).
+        self.last_event_time: float | None = None
+        self.last_metrics_refresh: float | None = None
+        self.last_metrics_error: str | None = None
+        # Monotonic time the runtime connected (server started). Used by the
+        # health policy's frozen-pump startup guard. None while disconnected.
+        self._connected_at: float | None = None
 
         # Video streaming state
         self._video_capture: Any | None = None
@@ -295,14 +400,20 @@ class MotionStageService:
         if self._uses_sdk_server_factory:
             self._ensure_sdk_importable(sdk_path)
         self.server = self._build_server(server_name)
+        self.scene_id = None
+        self._source_catalog_dirty = True
+        self._seen_attribute_batches = False
+        # Clear the event queue and sync/health state BEFORE binding the
+        # delegate or starting the pump. Both bind_delegate() and start() emit
+        # the initial scene snapshot (and early session_joined events) onto the
+        # SDK drain thread the instant they run; resetting afterwards raced and
+        # wiped that first snapshot, leaving the catalog/mode empty until the
+        # next unrelated event.
+        self._reset_runtime_sync_state()
         if self.delegate is not None:
             self.server.bind_delegate(self.delegate)
         self.endpoint = str(self.server.start())
-        self.scene_id = None
-        self.mode = RunMode.STOPPED
-        self._source_catalog_dirty = True
-        self._seen_attribute_batches = False
-        self._reset_refresh_health()
+        self._connected_at = time.monotonic()
         LOGGER.info("MotionStage service started at %s", self.endpoint)
         return self.endpoint
 
@@ -345,24 +456,32 @@ class MotionStageService:
         self.server = None
         self.endpoint = None
         self.scene_id = None
-        self.mode = RunMode.STOPPED
         self._active_recording_path = None
         self._last_metrics = None
         self._source_catalog_dirty = True
         self._seen_attribute_batches = False
         self._companion_ui_port = None
-        self._reset_refresh_health()
+        self._reset_runtime_sync_state()
         # Server-side registrations died with the server; keep the mapping
         # intent but forget the dead remote ids so a later start re-registers.
         self.invalidate_remote_mappings()
         self.mapping_sync_errors.clear()
         LOGGER.info("MotionStage service stopped")
 
-    def _reset_refresh_health(self) -> None:
-        self.last_sources_refresh = None
-        self.last_sources_error = None
-        self.last_runtime_refresh = None
-        self.last_runtime_error = None
+    def _reset_runtime_sync_state(self) -> None:
+        """Reset event/mode/health state on runtime start and stop."""
+        self.mode = RunMode.STOPPED
+        self.data_flow = DATA_FLOW_IDLE
+        self.recording_state = RECORDING_INACTIVE
+        self.recording_status = ""
+        self.last_event_time = None
+        self.last_metrics_refresh = None
+        self.last_metrics_error = None
+        self._connected_at = None
+        self._pending_server_events.clear()
+        self._pending_events_overflow = False
+        self._last_applied_snapshot_seq = None
+        self._mapping_bound_at.clear()
 
     def start_companion_ui(self) -> int:
         """Start the browser-served companion UI (idempotent) and return its port.
@@ -401,19 +520,36 @@ class MotionStageService:
         LOGGER.info("Scene synchronized to server: scene_id=%s", scene_id)
         return scene_id
 
-    def set_live_mode(self) -> None:
+    def set_data_flow(self, live: bool) -> None:
+        """Flip the data-flow axis (idle <-> live).
+
+        Recording requires live data flow, so dropping to idle stops an active
+        recording first. Uses the SDK's two-axis set_data_flow when present;
+        current SDK builds only expose the legacy composite set_mode, whose
+        "live"/"idle" values are exact data-flow-axis equivalents.
+        """
         self._require_server()
-        self.server.set_mode("live")
-        self.mode = RunMode.LIVE
-        LOGGER.info("Mode changed to live")
+        if not live and self.recording_state == RECORDING_ACTIVE:
+            self.stop_recording()
+        target = DATA_FLOW_LIVE if live else DATA_FLOW_IDLE
+        setter = getattr(self.server, "set_data_flow", None)
+        if callable(setter):
+            setter(target)
+        else:
+            self.server.set_mode(target)
+        # Optimistic local update; the authoritative mode_changed event
+        # confirms (or corrects) it on the next main-thread drain.
+        self.data_flow = target
+        if not live:
+            self.recording_state = RECORDING_INACTIVE
+        self.mode = self._mode_from_axes(self.data_flow, self.recording_state)
+        LOGGER.info("Data flow set to %s", target)
+
+    def set_live_mode(self) -> None:
+        self.set_data_flow(True)
 
     def set_stopped_mode(self) -> None:
-        self._require_server()
-        if self.mode == RunMode.RECORDING:
-            self.stop_recording()
-        self.server.set_mode("idle")
-        self.mode = RunMode.STOPPED
-        LOGGER.info("Mode changed to stopped")
+        self.set_data_flow(False)
 
     def reset_scene_baseline(self) -> int:
         self._require_server()
@@ -459,13 +595,20 @@ class MotionStageService:
         return [str(device_id) for device_id in self.server.mode_control_allowlist()]
 
     def start_recording(self, path: str) -> None:
+        """Start recording (requires the data-flow axis to already be live).
+
+        Recording is the second mode axis and is deliberately NOT auto-enabled
+        from idle: the UI disables Record while data flow is idle, and this
+        guard keeps programmatic callers honest.
+        """
         self._require_server()
-        if self.mode != RunMode.LIVE:
-            self.set_live_mode()
+        if self.data_flow != DATA_FLOW_LIVE:
+            raise RuntimeError("data flow must be live before recording (set data flow to live first)")
 
         self.server.recording.start_recording(path)
 
-        self.mode = RunMode.RECORDING
+        self.recording_state = RECORDING_ACTIVE
+        self.mode = self._mode_from_axes(self.data_flow, self.recording_state)
         self._active_recording_path = path
         LOGGER.info("Recording started: %s", path)
 
@@ -473,7 +616,8 @@ class MotionStageService:
         self._require_server()
         self.server.recording.stop_recording()
 
-        self.mode = RunMode.LIVE
+        self.recording_state = RECORDING_INACTIVE
+        self.mode = self._mode_from_axes(self.data_flow, self.recording_state)
         path = self._active_recording_path
         self._active_recording_path = None
         LOGGER.info("Recording stopped: %s", path)
@@ -515,6 +659,8 @@ class MotionStageService:
             remote_mapping_id=remote_mapping_id,
         )
         self.mappings[local_mapping_id] = mapping
+        if remote_mapping_id:
+            self._mark_mapping_bound(local_mapping_id)
         LOGGER.info(
             "Mapping added: %s -> %s.%s",
             mapping.source_output or "(unassigned)",
@@ -527,6 +673,7 @@ class MotionStageService:
         self._require_server()
         mapping = self.mappings.pop(mapping_id, None)
         self.mapping_sync_errors.pop(mapping_id, None)
+        self._mark_mapping_unbound(mapping_id)
         if mapping is None:
             return
         if mapping.remote_mapping_id:
@@ -548,6 +695,7 @@ class MotionStageService:
         """
         self.mappings = mappings_from_persisted_rows(rows)
         self.mapping_sync_errors.clear()
+        self._mapping_bound_at.clear()
         LOGGER.info("Mappings rehydrated from persisted rows: %d", len(self.mappings))
         return len(self.mappings)
 
@@ -597,6 +745,14 @@ class MotionStageService:
                     )
 
         self.mappings = rebuilt
+        # Drop bind stamps for mappings that no longer exist or lost their
+        # registration; kept-intent mappings retain theirs, reregister restamps.
+        for stale_id in [
+            mid
+            for mid in self._mapping_bound_at
+            if mid not in rebuilt or not rebuilt[mid].remote_mapping_id
+        ]:
+            self._mapping_bound_at.pop(stale_id, None)
         if changed:
             LOGGER.info("Mappings re-synced from persisted rows: %d", len(self.mappings))
             if self.server is not None:
@@ -633,6 +789,7 @@ class MotionStageService:
             mapping_id: replace(mapping, remote_mapping_id=None)
             for mapping_id, mapping in self.mappings.items()
         }
+        self._mapping_bound_at.clear()
 
     def unregister_all_remote_mappings(self) -> int:
         """Best-effort removal of every live remote registration from the server.
@@ -657,6 +814,7 @@ class MotionStageService:
                     mapping.remote_mapping_id,
                 )
             self.mappings[mapping_id] = replace(mapping, remote_mapping_id=None)
+            self._mark_mapping_unbound(mapping_id)
             dropped += 1
         if dropped:
             LOGGER.info("Unregistered %d remote mapping(s) from server", dropped)
@@ -732,6 +890,7 @@ class MotionStageService:
                 )
                 continue
             self.mappings[mapping_id] = replace(mapping, remote_mapping_id=remote_mapping_id)
+            self._mark_mapping_bound(mapping_id)
             self.mapping_sync_errors.pop(mapping_id, None)
             registered += 1
 
@@ -804,6 +963,10 @@ class MotionStageService:
             remote_mapping_id=new_remote_mapping_id,
         )
         self.mappings[mapping_id] = updated_mapping
+        if new_remote_mapping_id:
+            self._mark_mapping_bound(mapping_id)
+        else:
+            self._mark_mapping_unbound(mapping_id)
 
         LOGGER.info(
             "Mapping source updated: %s -> %s.%s",
@@ -937,35 +1100,583 @@ class MotionStageService:
         )
         LOGGER.debug("Event captured: %s", kind)
 
-    def capture_mode_event(self, event: dict[str, Any]) -> None:
-        # Log-only. `self.mode` is owned by the Blender main thread via
-        # refresh_runtime_state_from_server(), which polls the authoritative
-        # server.mode() every timer tick (~8ms). This handler runs on the SDK
-        # event-poller *background* thread; mutating self.mode here made it a
-        # second writer and the source of cross-thread mode races. The
-        # main-thread poll is both faster and the single source of truth, so we
-        # no longer mutate state here — we only surface the event for diagnostics.
-        mode_value = str(event.get("mode") or "").strip()
-        mapped_mode = self._mode_from_server_value(mode_value)
-        if mapped_mode is not None and mapped_mode != self.mode:
-            LOGGER.debug("Mode event from server (applied on main thread): %s", mapped_mode.value)
+    # --- Server event intake (SDK drain thread: enqueue ONLY) ---------------
+    #
+    # The delegate callbacks run on the SDK's background drain thread. To keep
+    # the single-writer rule (only the main-thread timer mutates addon state),
+    # they append the raw payloads to thread-safe queues; the main thread
+    # applies them via apply_pending_server_events(). The SDK pump is now a
+    # real event stream (not the old racy poller), so events are the catalog /
+    # mode / mapping / recording authority — the old per-tick polls are gone.
+
+    def _enqueue_server_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """Append one tagged, receive-stamped event to the single ordered queue.
+
+        Runs on the SDK drain thread. The queue is bounded; when it is full the
+        oldest event would be silently evicted, so we flag an overflow instead
+        and let the next main-thread drain recover with a fresh resync.
+        """
+        queue = self._pending_server_events
+        if queue.maxlen is not None and len(queue) >= queue.maxlen:
+            self._pending_events_overflow = True
+        queue.append((kind, dict(payload), time.monotonic()))
+
+    def capture_scene_snapshot(self, snapshot: dict[str, Any]) -> None:
+        self._enqueue_server_event("scene_snapshot", snapshot)
 
     def capture_client_event(self, event: dict[str, Any]) -> None:
-        # Log-only. The source/client catalog (_client_names,
-        # _client_source_outputs, _source_outputs) is owned by the Blender main
-        # thread via refresh_sources_from_server(), which rebuilds it from the
-        # authoritative server.sessions() every timer tick. This handler runs on
-        # the SDK event-poller *background* thread; mutating the catalog here was
-        # a redundant second writer and the root of the cross-thread catalog
-        # races (KeyError / dict-changed-size, ping-ponging entries). It is now a
-        # no-op signal — the main-thread refresh is the single source of truth.
-        client_id = self._extract_client_id(event) or "unknown"
-        kind = str(event.get("kind") or event.get("event") or "unknown").strip().lower()
-        LOGGER.debug(
-            "Client event from server (applied on main thread): kind=%s client_id=%s",
-            kind,
-            client_id,
+        self._enqueue_server_event("client_event", event)
+
+    def capture_mapping_event(self, event: dict[str, Any]) -> None:
+        self._enqueue_server_event("mapping_event", event)
+
+    def capture_mode_event(self, event: dict[str, Any]) -> None:
+        self._enqueue_server_event("mode_event", event)
+
+    def capture_recording_event(self, event: dict[str, Any]) -> None:
+        self._enqueue_server_event("recording_event", event)
+
+    # --- Server event application (MAIN THREAD ONLY) ------------------------
+
+    def apply_pending_server_events(self, limit: int = 256) -> ServerEventApplication:
+        """Drain the queued server events and apply them (main thread only).
+
+        Everything rides ONE ordered queue, so events are applied in true
+        arrival order regardless of kind: a snapshot wholesale (re)initializes
+        the client catalog, mode axes and mapping remote state, while deltas
+        (client/mapping/mode/recording) patch incrementally — and a delta that
+        arrived before a snapshot is applied before it, never clobbered by the
+        older snapshot. Returns which state domains changed so the timer syncs
+        UI properties / redraws only when needed.
+        """
+        result = ServerEventApplication()
+
+        # Overflow recovery first: the bounded queue evicted the oldest
+        # event(s), so surviving deltas may be against dropped state. Rebuild
+        # wholesale before applying what remains.
+        if self._pending_events_overflow:
+            self._pending_events_overflow = False
+            self._request_resync_after_overflow(result)
+
+        dispatch: dict[str, Callable[[dict[str, Any], ServerEventApplication], None]] = {
+            "scene_snapshot": self._apply_scene_snapshot,
+            "client_event": self._apply_client_event,
+            "mapping_event": self._apply_mapping_event,
+            "mode_event": self._apply_mode_event,
+            "recording_event": self._apply_recording_event,
+        }
+        queue = self._pending_server_events
+        for _ in range(limit):
+            if not queue:
+                break
+            kind, payload, recv_monotonic = queue.popleft()
+            apply_one = dispatch.get(kind)
+            if apply_one is None:
+                LOGGER.debug("Dropping server event with unknown kind tag: %s", kind)
+                continue
+            # Stash the receive time so snapshot reconciliation can tell a stale
+            # snapshot from a fresh one (see _reconcile_remote_mappings).
+            payload["__recv_monotonic__"] = recv_monotonic
+            # Defensive staleness guard: when the SDK stamps a seq, a delta
+            # whose seq predates our last wholesale snapshot reset describes
+            # state the snapshot already superseded — skip it.
+            if kind != "scene_snapshot" and self._is_stale_delta(payload):
+                continue
+            result.applied_events += 1
+            try:
+                apply_one(payload, result)
+            except Exception:
+                LOGGER.exception(
+                    "Failed to apply server event: %s",
+                    payload.get("type") or payload.get("kind") or kind or "<unknown>",
+                )
+        if result.applied_events:
+            self.last_event_time = time.monotonic()
+        return result
+
+    def _is_stale_delta(self, payload: dict[str, Any]) -> bool:
+        """True when payload carries a seq at/below the last applied snapshot."""
+        if self._last_applied_snapshot_seq is None:
+            return False
+        seq = payload.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return False
+        if seq <= self._last_applied_snapshot_seq:
+            LOGGER.debug(
+                "Ignoring stale delta seq=%d (last snapshot seq=%d)",
+                seq,
+                self._last_applied_snapshot_seq,
+            )
+            return True
+        return False
+
+    def _request_resync_after_overflow(self, result: ServerEventApplication) -> None:
+        """Recover from a dropped-event overflow by rebuilding state wholesale.
+
+        The SDK exposes no public "re-request snapshot" entry point, so the
+        catalog — the domain most affected by dropped client events — is rebuilt
+        directly from the server's session list. (Mode/recording/mapping deltas
+        lost to the overflow re-converge on the next natural snapshot; see
+        caveats.)
+        """
+        self._overflow_resync_count += 1
+        LOGGER.warning(
+            "Server-event queue overflowed (cap=%d); requesting resync to recover dropped state",
+            PENDING_SERVER_EVENTS_MAXLEN,
         )
+        try:
+            if self.resync_sources_from_server():
+                result.catalog_changed = True
+        except Exception:
+            LOGGER.exception("Resync after server-event overflow failed")
+
+    def _apply_scene_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        result: ServerEventApplication,
+    ) -> None:
+        """Wholesale (re)initialization from a full world snapshot.
+
+        Fires at pump start, on delegate (re)bind, after scene loads and after
+        event-stream lag: catalog, mode axes and mapping remote state are all
+        rebuilt from the snapshot rather than patched incrementally.
+        """
+        seq = snapshot.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            if self._last_applied_snapshot_seq is None or seq > self._last_applied_snapshot_seq:
+                self._last_applied_snapshot_seq = seq
+
+        sessions = snapshot.get("sessions") or []
+        if not isinstance(sessions, list):
+            sessions = []
+        merged_names, merged_outputs = self._merge_session_rows(
+            sessions,
+            advertised_by_device=self._advertised_outputs_by_device(),
+        )
+        if self._replace_source_catalog(merged_names, merged_outputs):
+            result.catalog_changed = True
+
+        axes = self._axes_from_payload(snapshot)
+        if axes is not None and self._apply_mode_axes(*axes):
+            result.mode_changed = True
+
+        remote_rows = snapshot.get("mappings") or []
+        recv_monotonic = snapshot.get("__recv_monotonic__")
+        if isinstance(remote_rows, list) and self._reconcile_remote_mappings(
+            remote_rows,
+            snapshot_recv_monotonic=recv_monotonic if isinstance(recv_monotonic, (int, float)) else None,
+        ):
+            result.mappings_changed = True
+
+    # Client-event kind vocabularies. Only these upsert/remove kinds mutate the
+    # catalog; any other kind is ignored (and warned about once) rather than
+    # fabricating a ghost catalog entry.
+    _CLIENT_UPSERT_KINDS = frozenset({"upsert", "session_joined", "joined", "added"})
+    _CLIENT_REMOVE_KINDS = frozenset({"removed", "session_left", "left"})
+
+    def _apply_client_event(
+        self,
+        event: dict[str, Any],
+        result: ServerEventApplication,
+    ) -> None:
+        """Patch the client/source catalog from one session_joined/left delta.
+
+        Only explicit join/upsert and remove kinds touch the catalog. Host
+        sessions (the in-process DCC) and closed sessions are never clients, so
+        they must not enter the catalog; unknown kinds are ignored (logged once)
+        rather than fabricating a ghost entry from an event of unknown meaning.
+        """
+        kind = str(event.get("kind") or event.get("event") or "").strip().lower()
+        client_id = self._extract_client_id(event)
+        if not client_id:
+            LOGGER.debug("Ignoring client event without a device id: %s", event)
+            return
+
+        if kind in self._CLIENT_REMOVE_KINDS:
+            merged_names = dict(self._client_names)
+            merged_outputs = {
+                existing_id: set(outputs)
+                for existing_id, outputs in self._client_source_outputs.items()
+            }
+            merged_names.pop(client_id, None)
+            merged_outputs.pop(client_id, None)
+            if self._replace_source_catalog(merged_names, merged_outputs):
+                result.catalog_changed = True
+            return
+
+        if kind not in self._CLIENT_UPSERT_KINDS:
+            if kind not in self._logged_unknown_client_kinds:
+                self._logged_unknown_client_kinds.add(kind)
+                LOGGER.warning(
+                    "Ignoring client event with unrecognized kind: %s", kind or "<none>"
+                )
+            return
+
+        # An upsert for the host session or a closed session is not a client;
+        # never let it into the catalog.
+        if event.get("is_host"):
+            LOGGER.debug("Ignoring host session in client event: %s", client_id)
+            return
+        if str(event.get("state") or "").strip().lower() == "closed":
+            LOGGER.debug("Ignoring closed session in client event: %s", client_id)
+            return
+
+        merged_names = dict(self._client_names)
+        merged_outputs = {
+            existing_id: set(outputs)
+            for existing_id, outputs in self._client_source_outputs.items()
+        }
+        client_name = str(event.get("device_name") or client_id).strip() or client_id
+        merged_names[client_id] = client_name
+        raw_advertised = self._normalize_advertised(event.get("advertised_attributes"))
+        if not raw_advertised:
+            # Join events carry identity but not the advertised outputs; enrich
+            # from the server's client catalog (one lookup per event —
+            # event-triggered, not a poll).
+            raw_advertised = self._advertised_outputs_by_device().get(client_id, [])
+        outputs = merged_outputs.setdefault(client_id, set())
+        for attribute in raw_advertised:
+            source_output = self._normalize_source_output(attribute, client_id=client_id)
+            if source_output:
+                outputs.add(source_output)
+
+        if self._replace_source_catalog(merged_names, merged_outputs):
+            result.catalog_changed = True
+
+    def _apply_mode_event(
+        self,
+        event: dict[str, Any],
+        result: ServerEventApplication,
+    ) -> None:
+        axes = self._axes_from_payload(event)
+        if axes is None:
+            LOGGER.debug("Ignoring mode event without usable axes: %s", event)
+            return
+        if self._apply_mode_axes(*axes):
+            result.mode_changed = True
+
+    def _apply_mapping_event(
+        self,
+        event: dict[str, Any],
+        result: ServerEventApplication,
+    ) -> None:
+        """Reconcile local mapping rows with one remote mapping event.
+
+        Local rows are persisted INTENT; the remote registration is runtime
+        state. A remote removal/release unbinds the dead remote id and surfaces
+        a sync_error on the row; a remote creation matching an unbound local
+        mapping's intent adopts the remote id (e.g. another operator surface
+        re-registered it) and clears the error.
+        """
+        kind = str(event.get("kind") or event.get("type") or "").strip().lower()
+        kind = kind.removeprefix("mapping_")
+
+        if kind in {"removed", "released"}:
+            remote_id = str(event.get("mapping_id") or "").strip()
+            if not remote_id:
+                return
+            if kind == "removed":
+                message = "mapping removed on server"
+            else:
+                reason = str(event.get("reason") or "").strip()
+                message = f"mapping released by server: {reason}" if reason else "mapping released by server"
+            if self._unbind_remote_mapping(remote_id, message):
+                result.mappings_changed = True
+            return
+
+        if kind in {"created", "updated"}:
+            summary = event.get("mapping")
+            if isinstance(summary, dict) and self._adopt_remote_mapping(summary):
+                result.mappings_changed = True
+            return
+
+        # lock_changed and unknown kinds carry no local state to reconcile.
+        LOGGER.debug("Ignoring mapping event kind: %s", kind or "<none>")
+
+    def _apply_recording_event(
+        self,
+        event: dict[str, Any],
+        result: ServerEventApplication,
+    ) -> None:
+        kind = str(event.get("kind") or event.get("type") or "").strip().lower()
+        if kind == "recording_started":
+            status = "Recording"
+        elif kind == "recording_stopped":
+            frame_count = event.get("frame_count")
+            try:
+                status = f"Recorded {int(frame_count)} frame(s)" if frame_count is not None else ""
+            except (TypeError, ValueError):
+                status = ""
+        elif kind == "playback_changed":
+            state = str(event.get("state") or "").strip().lower()
+            status = "" if state in {"", "stopped"} else f"Playback: {state}"
+        else:
+            # Take catalog changes (take_registered/selected/deleted) and
+            # unknown kinds don't affect the transport status line.
+            return
+        if status != self.recording_status:
+            self.recording_status = status
+            result.recording_changed = True
+
+    def _apply_mode_axes(self, data_flow: str, recording_state: str) -> bool:
+        if data_flow == self.data_flow and recording_state == self.recording_state:
+            return False
+        self.data_flow = data_flow
+        self.recording_state = recording_state
+        self.mode = self._mode_from_axes(data_flow, recording_state)
+        LOGGER.info(
+            "Mode synchronized from server event: data_flow=%s recording=%s",
+            data_flow,
+            recording_state,
+        )
+        return True
+
+    @staticmethod
+    def _mode_from_axes(data_flow: str, recording_state: str) -> RunMode:
+        if data_flow != DATA_FLOW_LIVE:
+            return RunMode.STOPPED
+        if recording_state == RECORDING_ACTIVE:
+            return RunMode.RECORDING
+        # Playback keeps the data plane flowing; RunMode has no playback value,
+        # so it rides as LIVE for the timer-cadence / sample-apply paths.
+        return RunMode.LIVE
+
+    @staticmethod
+    def _axes_from_payload(payload: dict[str, Any]) -> tuple[str, str] | None:
+        """(data_flow, recording) axes from a mode event/snapshot payload.
+
+        Modern payloads carry both axes explicitly; legacy ones only the
+        composite "mode" string, which maps 1:1 onto the axes.
+        """
+        data_flow = str(payload.get("data_flow") or "").strip().lower()
+        recording = str(payload.get("recording") or "").strip().lower()
+        if data_flow in _DATA_FLOW_VALUES and recording in _RECORDING_VALUES:
+            return (data_flow, recording)
+        mode_value = str(payload.get("mode") or "").strip().lower()
+        return _LEGACY_MODE_AXES.get(mode_value)
+
+    def _mark_mapping_bound(self, mapping_id: str) -> None:
+        """Record when a mapping's current remote registration was bound."""
+        self._mapping_bound_at[mapping_id] = time.monotonic()
+
+    def _mark_mapping_unbound(self, mapping_id: str) -> None:
+        self._mapping_bound_at.pop(mapping_id, None)
+
+    def _unbind_remote_mapping(self, remote_id: str, message: str) -> bool:
+        """Clear a dead remote registration from any local mapping holding it."""
+        changed = False
+        for mapping_id, mapping in list(self.mappings.items()):
+            if mapping.remote_mapping_id != remote_id:
+                continue
+            self.mappings[mapping_id] = replace(mapping, remote_mapping_id=None)
+            self._mark_mapping_unbound(mapping_id)
+            self.mapping_sync_errors[mapping_id] = message
+            changed = True
+            LOGGER.info(
+                "Remote mapping %s gone (%s); local mapping %s unbound",
+                remote_id,
+                message,
+                mapping_id,
+            )
+        return changed
+
+    def _adopt_remote_mapping(self, summary: dict[str, Any]) -> bool:
+        """Bind a remote mapping row to a matching unbound local mapping."""
+        remote_id = str(summary.get("mapping_id") or "").strip()
+        if not remote_id:
+            return False
+        if any(m.remote_mapping_id == remote_id for m in self.mappings.values()):
+            return False
+        source_device = str(summary.get("source_device") or "").strip()
+        normalized_output = self._normalize_source_output(
+            str(summary.get("source_output") or ""),
+            client_id=source_device or None,
+        )
+        target_object = str(summary.get("target_object") or summary.get("target_object_id") or "").strip()
+        target_attribute = str(summary.get("target_attribute") or "").strip()
+        for mapping_id, mapping in self.mappings.items():
+            if mapping.remote_mapping_id is not None:
+                continue
+            if (
+                mapping.target_object_id == target_object
+                and mapping.target_attribute == target_attribute
+                and mapping.source_output == normalized_output
+                and (mapping.source_device or "") == source_device
+            ):
+                self.mappings[mapping_id] = replace(mapping, remote_mapping_id=remote_id)
+                self._mark_mapping_bound(mapping_id)
+                self.mapping_sync_errors.pop(mapping_id, None)
+                LOGGER.info(
+                    "Adopted remote mapping %s for local mapping %s",
+                    remote_id,
+                    mapping_id,
+                )
+                return True
+        return False
+
+    def _reconcile_remote_mappings(
+        self,
+        remote_rows: list[Any],
+        snapshot_recv_monotonic: float | None = None,
+    ) -> bool:
+        """Wholesale remote-registration reconcile from a snapshot's mappings.
+
+        The snapshot's mapping list is the authoritative remote set, BUT a
+        snapshot is produced asynchronously and can be stale: it may have been
+        generated by the server before we locally (re)registered a mapping
+        (e.g. reregister_unbound_mappings() runs at runtime start, after the
+        initial snapshot was already emitted). Unbinding a fresh local
+        registration merely because it is absent from an older snapshot fights
+        the rehydration flow and stamps a false sync_error.
+
+        Guard: only unbind a locally-registered mapping on ABSENCE when we can
+        prove the snapshot is at least as new as that registration — i.e. the
+        snapshot was received at/after the mapping was bound. When the snapshot
+        predates the local bind (or its receive time is unknown), the mapping is
+        left intact and marked for re-verify instead. Remote rows matching an
+        unbound local mapping's intent are always adopted.
+        """
+        remote_by_id: dict[str, dict[str, Any]] = {}
+        for row in remote_rows:
+            if not isinstance(row, dict):
+                continue
+            remote_id = str(row.get("mapping_id") or "").strip()
+            if remote_id:
+                remote_by_id[remote_id] = row
+
+        changed = False
+        for mapping_id, mapping in list(self.mappings.items()):
+            if not mapping.remote_mapping_id or mapping.remote_mapping_id in remote_by_id:
+                continue
+            bound_at = self._mapping_bound_at.get(mapping_id)
+            snapshot_newer_than_bind = (
+                snapshot_recv_monotonic is not None
+                and (bound_at is None or snapshot_recv_monotonic > bound_at)
+            )
+            if not snapshot_newer_than_bind:
+                # Snapshot predates (or is unordered relative to) the local
+                # registration: it simply had not learned of it yet. Do not
+                # unbind on this stale evidence; a later snapshot that is truly
+                # newer will confirm or drop it.
+                LOGGER.debug(
+                    "Skipping unbind of mapping %s: snapshot older than local registration",
+                    mapping_id,
+                )
+                continue
+            self.mappings[mapping_id] = replace(mapping, remote_mapping_id=None)
+            self._mark_mapping_unbound(mapping_id)
+            self.mapping_sync_errors[mapping_id] = "mapping no longer registered on server"
+            changed = True
+            LOGGER.info(
+                "Local mapping %s unbound: remote registration missing from snapshot",
+                mapping_id,
+            )
+
+        for summary in remote_by_id.values():
+            if self._adopt_remote_mapping(summary):
+                changed = True
+        return changed
+
+    @staticmethod
+    def _normalize_advertised(raw: Any) -> list[str]:
+        if isinstance(raw, dict):
+            raw = list(raw.values())
+        elif raw is None:
+            raw = []
+        elif not isinstance(raw, (list, tuple, set)):
+            raw = [raw]
+        return [str(item) for item in raw if str(item).strip()]
+
+    def _advertised_outputs_by_device(self) -> dict[str, list[str]]:
+        """advertised_attributes per device_id from the server's client catalog.
+
+        Snapshot session rows and session_joined events carry client identity
+        but not the advertised outputs, so applying them consults the server's
+        sessions() catalog once per applied event (event-triggered, not a
+        poll).
+        """
+        if self.server is None:
+            return {}
+        try:
+            sessions = self.server.sessions()
+        except Exception:
+            LOGGER.debug("sessions() enrichment lookup failed", exc_info=True)
+            return {}
+        if not isinstance(sessions, list):
+            return {}
+        outputs: dict[str, list[str]] = {}
+        for session in sessions:
+            if not isinstance(session, dict) or session.get("is_host"):
+                continue
+            client_id = self._extract_client_id(session)
+            if not client_id:
+                continue
+            outputs[client_id] = self._normalize_advertised(session.get("advertised_attributes"))
+        return outputs
+
+    def _merge_session_rows(
+        self,
+        rows: list[Any],
+        advertised_by_device: dict[str, list[str]] | None = None,
+    ) -> tuple[dict[str, str], dict[str, set[str]]]:
+        """(names, outputs-per-client) from session rows (snapshot or sessions())."""
+        merged_names: dict[str, str] = {}
+        merged_outputs: dict[str, set[str]] = {}
+        for session in rows:
+            if not isinstance(session, dict) or session.get("is_host"):
+                continue
+            state = str(session.get("state") or "").strip().lower()
+            if state == "closed":
+                continue
+            client_id = self._extract_client_id(session)
+            if not client_id:
+                continue
+            client_name = str(session.get("device_name") or client_id).strip() or client_id
+            if client_id not in merged_names or merged_names[client_id] == client_id:
+                merged_names[client_id] = client_name
+            raw_advertised = self._normalize_advertised(session.get("advertised_attributes"))
+            if not raw_advertised and advertised_by_device is not None:
+                raw_advertised = advertised_by_device.get(client_id, [])
+            normalized_outputs = merged_outputs.setdefault(client_id, set())
+            for attribute in raw_advertised:
+                source_output = self._normalize_source_output(attribute, client_id=client_id)
+                if source_output:
+                    normalized_outputs.add(source_output)
+        return merged_names, merged_outputs
+
+    def _replace_source_catalog(
+        self,
+        merged_names: dict[str, str],
+        merged_outputs: dict[str, set[str]],
+    ) -> bool:
+        """Swap in a rebuilt catalog; returns True when anything changed.
+
+        Also clears mapping sources that point at now-disconnected clients and
+        bumps the catalog revision so cached enum items rebuild.
+        """
+        flattened_outputs: set[str] = set()
+        for outputs in merged_outputs.values():
+            flattened_outputs.update(outputs)
+
+        changed = (
+            merged_names != self._client_names
+            or merged_outputs != self._client_source_outputs
+            or flattened_outputs != self._source_outputs
+        )
+        mapping_changed = self._clear_disconnected_mapping_sources(set(merged_names.keys()))
+        changed = changed or mapping_changed
+        if changed:
+            self._client_names = merged_names
+            self._client_source_outputs = merged_outputs
+            self._source_outputs = flattened_outputs
+            self._bump_source_catalog_revision()
+            LOGGER.info(
+                "Source catalog replaced: clients=%d attributes=%d",
+                len(self._client_names),
+                len(self._source_outputs),
+            )
+        self._source_catalog_dirty = False
+        return changed
 
     def capture_attribute_batch(
         self,
@@ -1038,108 +1749,45 @@ class MotionStageService:
     def source_catalog_dirty(self) -> bool:
         return self._source_catalog_dirty
 
-    def refresh_sources_from_server(self) -> bool:
+    def resync_sources_from_server(self) -> bool:
+        """One-shot catalog rebuild from server.sessions() (manual refresh).
+
+        The catalog is normally event-driven (client events + scene
+        snapshots); this exists for the explicit "Refresh Clients" operator as
+        a recovery affordance and is NOT called on a poll cadence.
+        """
         if self.server is None:
             return False
-
         try:
             sessions = self.server.sessions()
-        except Exception as err:
-            self.last_sources_error = f"sessions: {str(err) or err.__class__.__name__}"
-            LOGGER.exception("Failed to refresh sessions from server")
+        except Exception:
+            LOGGER.exception("Failed to list sessions from server")
             return False
-
         if not isinstance(sessions, list):
-            self.last_sources_error = "sessions: unexpected payload"
             return False
+        merged_names, merged_outputs = self._merge_session_rows(sessions)
+        return self._replace_source_catalog(merged_names, merged_outputs)
 
-        merged_names: dict[str, str] = {}
-        merged_outputs: dict[str, set[str]] = {}
-        for session in sessions:
-            if not isinstance(session, dict):
-                continue
-            state = str(session.get("state") or "").strip().lower()
-            if state == "closed":
-                continue
+    def refresh_metrics_from_server(self) -> bool:
+        """Low-rate metrics poll (main thread, ~1 Hz).
 
-            client_id = self._extract_client_id(session)
-            if not client_id:
-                continue
-
-            client_name = str(session.get("device_name") or client_id).strip() or client_id
-            if client_id not in merged_names or merged_names[client_id] == client_id:
-                merged_names[client_id] = client_name
-
-            raw_advertised = session.get("advertised_attributes") or []
-            if isinstance(raw_advertised, dict):
-                raw_advertised = list(raw_advertised.values())
-            elif not isinstance(raw_advertised, (list, tuple, set)):
-                raw_advertised = [raw_advertised] if raw_advertised else []
-
-            normalized_outputs = merged_outputs.setdefault(client_id, set())
-            for attribute in raw_advertised:
-                source_output = self._normalize_source_output(str(attribute), client_id=client_id)
-                if source_output:
-                    normalized_outputs.add(source_output)
-
-        flattened_outputs: set[str] = set()
-        for outputs in merged_outputs.values():
-            flattened_outputs.update(outputs)
-
-        changed = (
-            merged_names != self._client_names
-            or merged_outputs != self._client_source_outputs
-            or flattened_outputs != self._source_outputs
-        )
-        mapping_changed = self._clear_disconnected_mapping_sources(set(merged_names.keys()))
-        changed = changed or mapping_changed
-        if changed:
-            self._client_names = merged_names
-            self._client_source_outputs = merged_outputs
-            self._rebuild_source_outputs()
-            self._bump_source_catalog_revision()
-            self._source_catalog_dirty = False
-            LOGGER.info(
-                "Source catalog replaced from server sessions: clients=%d attributes=%d",
-                len(self._client_names),
-                len(self._source_outputs),
-            )
-        else:
-            self._source_catalog_dirty = False
-        self.last_sources_refresh = time.monotonic()
-        self.last_sources_error = None
-        return changed
-
-    def refresh_runtime_state_from_server(self) -> bool:
+        Metrics are the one server domain with no events. A successful poll
+        also doubles as the connection-health heartbeat while the event plane
+        is quiet. Returns True when the high-signal counters changed.
+        """
         if self.server is None:
             return False
-
-        changed = False
-        refresh_failed = False
-
-        try:
-            mode_value = str(self.server.mode()).strip()
-        except Exception as err:
-            mode_value = ""
-            refresh_failed = True
-            self.last_runtime_error = f"mode: {str(err) or err.__class__.__name__}"
-            LOGGER.exception("Failed to read server mode")
-        mapped_mode = self._mode_from_server_value(mode_value)
-        if mapped_mode is not None and mapped_mode != self.mode:
-            self.mode = mapped_mode
-            changed = True
-            LOGGER.info("Mode synchronized from server poll: %s", self.mode.value)
 
         try:
             raw_metrics = self.server.metrics()
         except Exception as err:
-            raw_metrics = None
-            refresh_failed = True
-            self.last_runtime_error = f"metrics: {str(err) or err.__class__.__name__}"
+            self.last_metrics_error = f"metrics: {str(err) or err.__class__.__name__}"
             LOGGER.exception("Failed to read server metrics")
-        if hasattr(raw_metrics, 'accepted_sessions'):
-            # ServerMetrics dataclass from modern SDK
-            metrics = (
+            return False
+
+        if hasattr(raw_metrics, "accepted_sessions"):
+            # ServerMetrics dataclass from the modern SDK wrapper.
+            metrics: tuple[int, ...] | None = (
                 int(raw_metrics.accepted_sessions),
                 int(raw_metrics.rejected_sessions),
                 int(raw_metrics.motion_datagrams),
@@ -1150,12 +1798,18 @@ class MotionStageService:
             )
         elif isinstance(raw_metrics, tuple) and len(raw_metrics) == 7:
             metrics = tuple(int(value) for value in raw_metrics)
+        else:
+            metrics = None
+
+        changed = False
+        if metrics is not None:
             previous_metrics = self._last_metrics
             self._last_metrics = metrics
 
-            # Avoid noisy per-tick INFO logs: ticks/publishes advance continuously.
-            # Log INFO only when high-signal counters change.
+            # Avoid noisy per-poll INFO logs: ticks/publishes advance
+            # continuously. Log INFO only when high-signal counters change.
             if previous_metrics is not None and metrics[:5] != previous_metrics[:5]:
+                changed = True
                 LOGGER.info(
                     "Server metrics: accepted=%d rejected=%d datagrams=%d updates=%d signaling=%d",
                     metrics[0],
@@ -1175,10 +1829,8 @@ class MotionStageService:
                     metrics[6],
                 )
 
-        if not refresh_failed:
-            self.last_runtime_refresh = time.monotonic()
-            self.last_runtime_error = None
-
+        self.last_metrics_refresh = time.monotonic()
+        self.last_metrics_error = None
         return changed
 
     def drain_pending_samples(self, limit: int = 256) -> list[TrackSample]:
@@ -1242,6 +1894,7 @@ class MotionStageService:
             )
             for mapping in run.mappings
         }
+        self._mapping_bound_at.clear()
         self.clear_samples()
         self.samples.extend(run.samples)
         return run
@@ -1391,15 +2044,46 @@ class MotionStageService:
             mapping_count=len(self.mappings),
             sample_count=len(self.samples),
             loaded_run_name=self.loaded_run.name if self.loaded_run else None,
+            data_flow=self.data_flow,
+            recording_state=self.recording_state,
+            recording_status=self.recording_status,
             video_streaming=self._video_streaming,
             video_peer_count=video_peer_count,
             video_status=video_status,
             video_last_frame_age_ms=video_last_frame_age_ms,
-            last_sources_refresh=self.last_sources_refresh,
-            last_sources_error=self.last_sources_error,
-            last_runtime_refresh=self.last_runtime_refresh,
-            last_runtime_error=self.last_runtime_error,
+            last_event_time=self.last_event_time,
+            last_metrics_refresh=self.last_metrics_refresh,
+            last_metrics_error=self.last_metrics_error,
+            connected_since=self._connected_at,
+            pump_alive=self.pump_liveness(),
         )
+
+    def pump_liveness(self) -> bool | None:
+        """Best-effort liveness of the SDK's background event-drain thread.
+
+        The metrics poll runs on the main thread and cannot detect a dead pump,
+        so the health policy needs an independent signal. Prefer a public SDK
+        health probe when one exists; otherwise fall back to the drain thread's
+        own is_alive(). Returns True/False when determinable, or None when the
+        SDK exposes no signal at all (health falls back to the startup guard).
+        """
+        if self.server is None:
+            return None
+        for probe_name in ("pump_alive", "is_pump_alive", "event_pump_alive"):
+            probe = getattr(self.server, probe_name, None)
+            if callable(probe):
+                try:
+                    return bool(probe())
+                except Exception:
+                    LOGGER.debug("pump liveness probe %s failed", probe_name, exc_info=True)
+                    return None
+        thread = getattr(self.server, "_event_thread", None)
+        if thread is not None:
+            try:
+                return bool(thread.is_alive())
+            except Exception:
+                return None
+        return None
 
     def _ensure_sdk_importable(self, sdk_path: str | None) -> None:
         candidates = self._sdk_path_candidates(sdk_path)
@@ -1554,16 +2238,6 @@ class MotionStageService:
             return None
         return normalized
 
-    def _mode_from_server_value(self, value: str) -> RunMode | None:
-        normalized = value.strip().lower()
-        if normalized in {"idle", "stopped", "stop"}:
-            return RunMode.STOPPED
-        if normalized == "live":
-            return RunMode.LIVE
-        if normalized in {"recording", "record"}:
-            return RunMode.RECORDING
-        return None
-
     def _clear_disconnected_mapping_sources(self, connected_client_ids: set[str]) -> bool:
         changed = False
         for mapping_id, mapping in list(self.mappings.items()):
@@ -1584,6 +2258,7 @@ class MotionStageService:
                 component_mask=mapping.component_mask,
                 remote_mapping_id=None,
             )
+            self._mark_mapping_unbound(mapping_id)
             changed = True
             LOGGER.info(
                 "Mapping source cleared due to disconnected client: mapping=%s target=%s.%s source_device=%s",
@@ -1593,12 +2268,6 @@ class MotionStageService:
                 source_device,
             )
         return changed
-
-    def _rebuild_source_outputs(self) -> None:
-        rebuilt: set[str] = set()
-        for outputs in self._client_source_outputs.values():
-            rebuilt.update(outputs)
-        self._source_outputs = rebuilt
 
     def _bump_source_catalog_revision(self) -> None:
         self._source_catalog_revision += 1
