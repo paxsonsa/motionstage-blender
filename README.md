@@ -1,265 +1,49 @@
-# MotionStage Blender Integration
+# MotionStage for Blender
 
-Blender extension/add-on that adds a **MotionStage** panel in:
+Film your Blender scene with a phone or an iPad. You see the shot live on the device, walk around to move the camera, touch things to focus on them, and every take you record turns into keyframes.
 
-- `View3D > Sidebar > MotionStage`
-- `Properties > Scene > MotionStage`
+This is the add-on. The hub it starts, the protocol and the clients for other software are in [MotionStage](https://github.com/paxsonsa/MotionStage), whose README also explains the app and the hub page. The iPhone and iPad app is a separate product. It is not in the App Store yet.
 
-It supports:
+## Try it
 
-- one-button runtime toggle (`Start Runtime` / `Stop Runtime`)
-- scene sync on runtime start (DCC scene is authoritative; no synthetic default scene)
-- one-button mode toggles (`Set Live` / `Set Stopped`, `Start Recording` / `Stop Recording`)
-- automatic recording path resolution from the current `.blend` scene path
-- create/remove attribute mappings with interactive selectors
-- manual and auto-refresh client/attribute source lists when new clients advertise
-- add unassigned mappings first, then bind/clear source attributes as clients join
-- select target attributes from the chosen scene object (including custom properties)
-- bulk-add mappings for all objects and all supported properties in the active scene
-- explicit baseline controls:
-  - reset scene to baseline
-  - commit current scene values as baseline
-  - commit current object values as baseline
-- capture incoming attribute batches as animation-track samples
-- take-numbered run naming with auto-increment
-- save/load run files (`.msrun.json`)
-- auto-apply loaded runs to Blender keyframes (optional toggle)
-
-## Repo Initialization
-
-This repository is initialized as a standalone git project.
-
-## Architecture
-
-- `motionstage_blender/service.py`: runtime orchestration, mapping lifecycle, run persistence, keyframe planning
-- `motionstage_blender/delegate.py`: MotionStage delegate bridge that captures events/attribute batches
-- `motionstage_blender/models.py`: immutable mapping/sample/run models
-- `motionstage_blender/storage.py`: JSON save/load for run files
-- `motionstage_blender/addon.py`: Blender panel, operators, UI list, and timer-driven scene updates
-- `motionstage_blender/__init__.py`: add-on package entrypoint (`bl_info`, `register`, `unregister`)
-- `__init__.py` + `blender_manifest.toml`: Blender Extension entrypoint/manifest
-
-## Matrix Checklist
-
-| Phase | Body of Work | Detailed Steps | Exit Criteria |
-|---|---|---|---|
-| P1 | Core Domain | Implement run/mapping/sample models and robust serialization. | Run data roundtrips without loss. |
-| P2 | Runtime Service | Encapsulate MotionStage server lifecycle, mode transitions, and mapping CRUD behind one service abstraction. | UI does not call SDK directly outside service boundary. |
-| P3 | Blender UX | Build sidebar panel + operators for connect/mode/mapping/save/load/apply workflow. | Full interaction available from Blender UI. |
-| P4 | Validation | Add pytest coverage for service and delegate behavior, then execute tests. | Tests pass locally and behavior is reproducible. |
-
-## Prerequisites
-
-- Blender 4.x
-- Python 3.10+
-- MotionStage SDK access for runtime usage:
-  - Use a bundled extension zip built with `scripts/build_bundle.py` (includes `motionstage_sdk`)
-  - OR install/set a local SDK path via `MOTIONSTAGE_SDK_PATH` / panel field for dev workflows
-
-## Local Dev
+You need Blender 4.2 or newer, Python, and a MotionStage package for your system. Nothing is released yet, so for now build the package with `scripts/build_sdk.py` in a MotionStage checkout next to this one. That needs Rust.
 
 ```bash
-python -m pip install -e .[dev]
-python -m pytest -q
+scripts/build.py --install      # finds the package next door. You can also name one
 ```
 
-## Build Bundled Extension Zip (SDK Included)
+In Blender, press N in the 3D view, open the MotionStage tab and click Start stage. Scan the code with the app. You only pair once per device.
 
-This repository includes a build script that combines:
-- Blender add-on payload (`__init__.py`, `blender_manifest.toml`, `motionstage_blender/`)
-- MotionStage Python bindings wheel contents under `vendor/site-packages/`
+To move any other object like a camera, select it and tick "Put on stage". To put a number on a wheel in the app, right-click it in Blender and choose "Put on MotionStage". Every take becomes a new action, and earlier takes stay in the file.
 
-The add-on automatically checks `vendor/site-packages` as an SDK import path fallback.
+## Change it
 
-1. Build bindings wheel in the MotionStage main repository (`MotionStage`):
+| Folder | What is in it |
+|---|---|
+| `motionstage_blender/scene.py` | Reads, moves and keys Blender objects. Knows nothing about networking |
+| `motionstage_blender/session.py` | The running stage. Starts the hub and moves data on Blender's main thread |
+| `motionstage_blender/views.py` | Renders the live pictures |
+| `motionstage_blender/ui.py` | The MotionStage tab |
+| `tests/` | A real Blender, a real hub and a pretend phone |
 
 ```bash
-python -m maturin build \
-  --manifest-path /Users/apaxson/work/projects/MotionStage/crates/motionstage-sdk-python/Cargo.toml \
-  --release \
-  --features extension-module \
-  -i python \
-  -o /Users/apaxson/work/projects/MotionStage/target/wheels
+scripts/build.py && scripts/run_tests.sh      # opens a Blender window for about a minute. Needs uv
 ```
 
-2. Build bundled add-on zip in this repository:
+Close heavy programs first, because two of the tests measure speed. `MOTIONSTAGE_HUB=/path/to/motionstage` runs everything with another hub.
 
-```bash
-python scripts/build_bundle.py \
-  --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
-  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
-  --python-tag cp311
-```
+## Known limits
 
-3. Install the generated zip from Blender Extensions UI (or via CLI):
+- The add-on has run in Blender 4.5.3 and 5.3.1, on an Apple silicon Mac only.
+- The live view uses your 3D viewport's shading. Depth of field only shows in Material Preview or Rendered, while the viewport is looking through that camera.
+- Heavy scenes shrink the live view to hold the frame rate. Every camera somebody watches costs Blender another render, small pictures included.
+- While somebody watches, the add-on lowers Blender's viewport samples to 4. It puts your number back when they stop and before you save.
+- It is not on extensions.blender.org. Their rules do not allow a compiled program like the hub inside an add-on.
 
-```bash
-/Applications/Blender.app/Contents/MacOS/Blender \
-  --command extension install-file \
-  -r user_default \
-  -e /Users/apaxson/work/projects/motionstage-blender/dist/<generated-bundle-zip>.zip
-```
+## Making a release
 
-4. Open either panel location listed above and click **Start Runtime**.
-5. Optional console logging verbosity:
-   - `MOTIONSTAGE_BLENDER_LOG_LEVEL=DEBUG` (default `INFO`)
+Put the version in `motionstage_blender/blender_manifest.toml` and the MotionStage release you want inside in `.github/workflows/release.yml`. Run the tests, then push a tag like `v3.1.0`. GitHub puts the add-on for macOS, Windows and Linux into a draft release.
 
-## CI Bundle Builds (Linux/macOS/Windows, Python 3.11)
+## License
 
-GitHub Actions workflow: `.github/workflows/build-bundle.yml`
-
-- Matrix: `ubuntu-latest`, `macos-latest`, `windows-latest`
-- Python: `3.11`
-- Builds MotionStage bindings wheel from main repo (`paxsonsa/MotionStage` by default)
-- Runs `pytest`
-- Builds bundled add-on zip via `scripts/build_bundle.py`
-- Uploads one bundle artifact per OS
-
-Optional configuration:
-- Repository variables:
-  - `MOTIONSTAGE_BINDINGS_REPO`
-  - `MOTIONSTAGE_BINDINGS_REF`
-  - `MOTIONSTAGE_BINDINGS_MANIFEST_PATH`
-  - `MOTIONSTAGE_BINDINGS_FEATURES` (default `extension-module`)
-- Secret for private bindings repo:
-  - `MOTIONSTAGE_REPO_TOKEN`
-
-## Versioning + Tagged Releases
-
-Version is intentionally kept in three places and must stay aligned:
-- `blender_manifest.toml`
-- `pyproject.toml`
-- `motionstage_blender/__init__.py` (`bl_info["version"]`)
-
-Helpers:
-
-```bash
-# validate all version sources are aligned
-python scripts/version.py
-
-# bump all version sources together
-python scripts/version.py --set 0.2.0
-```
-
-Release flow:
-1. Bump version with `python scripts/version.py --set X.Y.Z`.
-2. Run tests and commit changes.
-3. Create tag `vX.Y.Z` on that commit.
-4. Push commit and tag.
-5. Tag push triggers `.github/workflows/release.yml`, which:
-   - validates tag/version match,
-   - builds bundled artifacts on Linux/macOS/Windows (Python 3.11),
-   - publishes/updates the GitHub Release and uploads all bundle zips.
-
-## Debug/Test Workflow (MotionStage + Blender Add-on)
-
-Use this loop when iterating on the runtime, SDK bridge, or add-on behavior.
-
-Repos:
-- Core/runtime/CLI/Python SDK: `/Users/apaxson/work/projects/MotionStage`
-- Blender add-on: `/Users/apaxson/work/projects/motionstage-blender`
-- Optional convenience symlink:
-  - `ln -s /Users/apaxson/work/projects/motionstage-blender /Users/apaxson/work/projects/MotionStage/motionstage-blender`
-
-### 1) Rebuild Python SDK (Rust extension)
-
-From `/Users/apaxson/work/projects/MotionStage`:
-
-```bash
-python3 -m maturin build \
-  --manifest-path crates/motionstage-sdk-python/Cargo.toml \
-  --release \
-  --features extension-module \
-  -i python \
-  -o target/wheels
-```
-
-Why: `scripts/build_bundle.py` consumes the built wheel and embeds it into the bundled extension zip.
-
-### 2) Build bundled Blender extension zip
-
-From `/Users/apaxson/work/projects/motionstage-blender`:
-
-```bash
-python scripts/build_bundle.py \
-  --bindings-wheel-dir /Users/apaxson/work/projects/MotionStage/target/wheels \
-  --output-dir /Users/apaxson/work/projects/motionstage-blender/dist \
-  --python-tag cp311
-
-/Applications/Blender.app/Contents/MacOS/Blender \
-  --command extension install-file \
-  -r user_default \
-  -e /Users/apaxson/work/projects/motionstage-blender/dist/<generated-bundle-zip>.zip
-```
-
-### 3) Launch Blender
-
-```bash
-MOTIONSTAGE_BLENDER_LOG_LEVEL=DEBUG \
-/Applications/Blender.app/Contents/MacOS/Blender --python-use-system-env
-```
-
-### 4) Runtime use
-
-In Blender panel:
-- Click **Start Runtime** and copy endpoint (for example `127.0.0.1:<port>`).
-
-From `MotionStage` repo:
-
-```bash
-cargo run -p motionstage-cli -- simulate --connect 127.0.0.1:<port> --output-attribute demo.position
-```
-
-In simulator:
-- Run `start`.
-
-### 5) Iteration loop (after code changes)
-
-1. Rebuild SDK wheel.
-2. Rebuild/reinstall bundled add-on extension zip.
-3. Restart Blender (required to avoid stale add-on/runtime state).
-4. Retest simulator connection and streaming.
-
-## Legacy Install (Optional)
-
-1. Zip this repo with `motionstage_blender/__init__.py` at zip root.
-2. Use `Edit > Preferences > Add-ons > Install...`.
-3. Blender will classify that install as **Legacy**.
-
-## Usage Flow
-
-1. Configure runtime settings and click **Start Runtime**.
-   - this synchronizes the active Blender scene to the MotionStage server using stable scene/object UUIDs.
-2. Use the mode toggles:
-   - **Set Live** / **Set Stopped**
-   - **Start Recording (take_###)** / **Stop Recording**
-3. Use **Recording Path**:
-   - `Auto (Scene)` stores under `<blend-dir>/recordings/<scene>/<take>.cmtrk`
-   - `Custom` uses an explicit file path.
-4. Use **Baseline** controls:
-   - **Reset Scene Baseline** restores current values from baseline defaults scene-wide.
-   - **Commit Scene Baseline** first syncs current Blender (DCC) values to runtime, then captures them as new defaults scene-wide.
-   - **Commit Object Baseline** first syncs current Blender (DCC) values to runtime, then captures the selected object's values as defaults.
-5. Add mappings:
-   - choose **Source Mode**:
-     - `Advertised`: client + attribute dropdowns from connected client advertisements
-     - `Manual`: direct source-output text entry
-   - use **Refresh Clients** for immediate UI refresh; lists also auto-refresh on new advertisements
-   - choose target object via object search.
-   - choose target attribute via selector (`Position`, `Rotation`, `Scale`, custom props) or manual mode.
-   - custom properties are only included if they are mapping-safe types:
-     bool/int/float or numeric vectors (length 1-4).
-   - you can add a mapping with no source; it appears as `(unassigned)` until assigned.
-   - select a mapping and use **Assign Source** or **Clear Source** to rebind as clients join.
-   - use **Add All Scene Objects** to create mappings for every object and every supported property
-     (position/rotation/scale + custom properties).
-6. Save runs; take numbers auto-increment when enabled.
-7. Load runs:
-   - with **Auto Apply On Load** enabled, keyframes are applied immediately
-   - otherwise click **Apply Loaded Run** manually.
-
-## Notes
-
-- Live sample application supports `position`, `rotation`/`rotation_quaternion`, and `scale` targets.
-- Track files are JSON (`.msrun.json`) designed for deterministic roundtrip in tests.
-- Mapping targets are stored by stable object UUID (`target_object_id`) plus display name.
+GPL 3.0 or later, see `LICENSE`. You can use it for anything, paid work included. If you share a changed version, share its source under the GPL too. The MotionStage client and hub that end up in the finished add-on are under the Apache License 2.0.

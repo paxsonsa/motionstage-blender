@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+id = "motionstage"
+version = "3.0.0"
+name = "MotionStage"
+tagline = "Film your scene with a phone or tablet as the camera"
+maintainer = "apaxson"
+type = "add-on"
+tags = ["Camera", "Animation"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 Andrew Paxson"]
+
+[permissions]
+network = "Talk to phones and tablets on your local network"
+files = "Save takes next to your .blend file"
