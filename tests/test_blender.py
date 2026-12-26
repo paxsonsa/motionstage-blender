@@ -643,6 +643,36 @@ def test_saving_moves_takes_next_to_the_file_and_reload_keeps_working(b, phone):
     assert sid(b) == before
 
 
+def test_a_window_with_another_scene_does_not_crash_blender(b, phone):
+    cam, seen = sid(b), []
+    phone.on_video = seen.append
+    b.run("""with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+    bpy.ops.wm.window_new_main()
+bpy.context.window_manager.windows[1].scene = bpy.data.scenes.new('Other')""")
+    phone.request("view.open", {"subject": cam, "height": 240, "fps": 30})
+    move = lambda: b.run("%s.location.x += 0.01; S.dirty()" % CAM)
+    b.wait(lambda: seen, every=move)
+    # The only 3D viewport left belongs to the other scene.
+    b.run("""for a in bpy.context.window_manager.windows[0].screen.areas:
+    if a.type == 'VIEW_3D':
+        a.type = 'TEXT_EDITOR'""")
+    time.sleep(0.3)
+    phone.poll()
+    seen.clear()
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 1.0, every=move)
+    assert b.proc.poll() is None and not seen
+    b.run("""ws = bpy.context.window_manager.windows
+for a in ws[0].screen.areas:
+    if a.type == 'TEXT_EDITOR':
+        a.type = 'VIEW_3D'
+with bpy.context.temp_override(window=ws[1]):
+    bpy.ops.wm.window_close()
+bpy.data.scenes.remove(bpy.data.scenes['Other'])""")
+    b.wait(lambda: seen, every=move)
+    phone.request("view.close", {"subject": cam})
+
+
 def test_the_hub_page_can_restart_the_hub(b, phone):
     old = b.run("result=S.hub.process.pid")
     page, takes = b.run("result=S.hub.info['page']"), set(phone.stage["takes"])

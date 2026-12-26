@@ -7,10 +7,12 @@ import bpy
 import gpu
 
 
-def find_view3d():
-    """The largest 3D viewport. Its shading settings decide how the stream looks."""
+def find_view3d(scene):
+    """The largest 3D viewport of a scene. Its shading settings decide how the stream looks."""
     best = None
     for window in bpy.context.window_manager.windows:
+        if window.scene != scene:
+            continue  # Blender crashes when it draws one scene with the view layer of another
         for area in window.screen.areas:
             if area.type == "VIEW_3D" and (best is None or area.width * area.height > best[0]):
                 region = next((r for r in area.regions if r.type == "WINDOW"), None)
@@ -92,7 +94,7 @@ class View:
 
     def render(self, scene, camera, height, budget, aspect, clean=True):
         """Returns (width, height, buffer), bottom row first, or None without a viewport. `budget` is seconds per picture."""
-        where = find_view3d()
+        where = find_view3d(scene)
         if where is None:
             return None
         space, region, window = where
