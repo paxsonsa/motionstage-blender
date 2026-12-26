@@ -178,9 +178,9 @@ class Session:
             self.clock = clock
             self.host.notify("timeline.set", clock)
 
-    def send_poses(self, scene):
+    def send_poses(self, scene, only=None):
         """Tell the hub about objects that Blender moved, so grabbing one starts in the right place."""
-        for sid in self.known:
+        for sid in self.known if only is None else only:
             o = self.objects.get(sid)
             handle = self.host.handles.get(sid)
             if o is None or handle is None or self.engaged(sid):
@@ -319,7 +319,7 @@ class Session:
             self.stop()
             self.error = why
             return None
-        now = time.monotonic()
+        now = time.perf_counter()  # monotonic only moves every 16 ms on Windows
         scene = bpy.context.scene
         host.poll()
         if self.again:
@@ -334,6 +334,9 @@ class Session:
         if now >= self.next_pose:
             self.next_pose = now + 0.1
             self.send_poses(scene)
+        followed = host.stage.get("motion")  # a motion base or a camera head wants every movement
+        if followed:
+            self.send_poses(scene, followed)
         if now >= self.next_pairing:
             self.next_pairing = now + 2.0
             host.call("hub.pairing", {}, self.got_pairing)
@@ -341,7 +344,7 @@ class Session:
         self.recording = host.stage["timeline"]["state"] == "recording"
         if not self.recording:
             self.touched.clear()
-        busy = host.stage["views"] or self.recording or any(self.focus_mode(k) in ("auto", "track") for k in self.known) or any(r["engaged"] for r in host.stage["rigs"].values())
+        busy = host.stage["views"] or followed or self.recording or any(self.focus_mode(k) in ("auto", "track") for k in self.known) or any(r["engaged"] for r in host.stage["rigs"].values())
         return 0.003 if busy else 0.05
 
     def got_pairing(self, result, _error):

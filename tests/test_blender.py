@@ -85,7 +85,7 @@ c.matrix_world = Matrix.Translation((7.36,-6.93,4.96)) @ Vector((-7.36,6.93,-4.9
     def got(v):
         phone.frames.append(v)
         if v.t:
-            lags.append((time.monotonic_ns() // 1000 - v.t) / 1000)
+            lags.append((time.perf_counter_ns() // 1000 - v.t) / 1000)
 
     phone.on_video = got
     phone.frames.clear()
@@ -331,6 +331,42 @@ def test_a_busy_camera_does_not_starve_the_others(b, phone):
     assert small >= 12 and busy > small, (busy, small)
 
 
+def test_a_machine_follows_what_blender_animates(b, phone):
+    """A motion base wants every frame of the car, not ten a second, and nobody has to watch it."""
+    b.run("""import math
+o = bpy.data.objects.new("Buck", None)
+bpy.context.scene.collection.objects.link(o)
+o.motionstage_exposed = True
+for f in range(1, 73):
+    o.location.z = f / 24
+    o.rotation_euler.x = -math.radians(f / 4)
+    o.keyframe_insert("location", frame=f)
+    o.keyframe_insert("rotation_euler", frame=f)""")
+    car = b.wait(lambda: next((k for k, s in phone.stage["subjects"].items() if s["name"] == "Buck"), None))
+    for cam in list(phone.stage["views"]):
+        phone.request("view.close", {"subject": cam})
+    before = phone.stage["timeline"]["frame"]
+    phone.request("timeline.seek", {"frame": 1})
+    handle = phone.request("motion.open", {"subject": car})["handle"]
+    time.sleep(0.2)
+    phone.take_poses()
+    got = []
+    phone.request("timeline.play")
+    b.wait(lambda: got and got[-1].position[1] > 2, every=lambda: got.extend(p for p in phone.take_poses() if p.handle == handle))
+    phone.request("timeline.pause")
+    phone.request("motion.close", {"subject": car})
+    heights = [round(p.position[1] * 24) for p in got]
+    print("followed %d of %d frames" % (len(set(heights)), heights[-1] - heights[0] + 1))
+    assert len(set(heights)) >= 0.9 * (heights[-1] - heights[0] + 1)
+    # The time it says it moved is the time the timeline had that frame.
+    late = [(p.t - got[0].t) / 1e6 - (h - heights[0]) / 24 for p, h in zip(got, heights)]
+    assert max(map(abs, late)) < 0.045, late
+    b.run("bpy.data.objects.remove(bpy.data.objects['Buck'])")
+    b.wait(lambda: car not in phone.stage["subjects"])
+    phone.request("timeline.seek", {"frame": before})
+    b.wait(lambda: b.run("result=bpy.context.scene.frame_current") == before)
+
+
 def test_the_hub_page_opens_and_shows_what_blender_keyed(b, phone):
     b.run("""import webbrowser
 webbrowser.open = lambda url: opened.append(url)
@@ -401,6 +437,16 @@ def test_the_checker_has_nothing_to_fix(b, phone):
     print(*("%-5s %-12s %s" % f for f in found), sep="\n")
     assert len(found) > 10 and not [f for f in found if f.level == FIX]
     assert b.run(keys) > had
+
+
+def test_the_link_can_be_copied(b, phone):
+    """A Raspberry Pi has no camera to scan the code with."""
+    got = b.run("""import sys, types
+ui = next(m for n, m in sys.modules.items() if n.endswith('.motionstage.ui'))
+c = types.SimpleNamespace(window_manager=types.SimpleNamespace(clipboard=''))  # not the real one, that is yours
+ui.MOTIONSTAGE_OT_copy_link.go(None, c)
+result = c.window_manager.clipboard""")
+    assert got.startswith("motionstage://") and "fp=" in got and "code=" in got
 
 
 def test_no_errors_were_logged(b, phone):

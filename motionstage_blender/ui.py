@@ -121,6 +121,15 @@ class MOTIONSTAGE_OT_forget(_Op):
         STAGE.pairing = STAGE.host.request("hub.pairing")
 
 
+class MOTIONSTAGE_OT_copy_link(_Op):
+    bl_idname = "motionstage.copy_link"
+    bl_label = "Copy link"
+    bl_description = "Copy the pairing link, for a Raspberry Pi or a script that cannot scan the code"
+
+    def go(self, context):
+        context.window_manager.clipboard = STAGE.host.request("hub.pairing")["url"]
+
+
 class MOTIONSTAGE_OT_record(_Op):
     bl_idname = "motionstage.record"
     bl_label = "Record"
@@ -319,6 +328,7 @@ def pairing(layout):
     row.alignment = "CENTER"
     row.enabled = False
     row.label(text="%s:%s" % (p["address"], p["port"]))
+    col.operator("motionstage.copy_link", icon="COPYDOWN")
     if p.get("paired"):
         col.operator("motionstage.forget")
 
@@ -412,7 +422,7 @@ def wrap(text, width=34):
     return lines
 
 
-_CLASSES = (Preferences, Control, MOTIONSTAGE_OT_control_add, MOTIONSTAGE_OT_control_remove, MOTIONSTAGE_OT_start, MOTIONSTAGE_OT_stop, MOTIONSTAGE_OT_page, MOTIONSTAGE_OT_forget, MOTIONSTAGE_OT_record,
+_CLASSES = (Preferences, Control, MOTIONSTAGE_OT_control_add, MOTIONSTAGE_OT_control_remove, MOTIONSTAGE_OT_start, MOTIONSTAGE_OT_stop, MOTIONSTAGE_OT_page, MOTIONSTAGE_OT_forget, MOTIONSTAGE_OT_copy_link, MOTIONSTAGE_OT_record,
             MOTIONSTAGE_OT_take, MOTIONSTAGE_OT_look, MOTIONSTAGE_PT_main, MOTIONSTAGE_PT_devices,
             MOTIONSTAGE_PT_subjects, MOTIONSTAGE_PT_takes, MOTIONSTAGE_PT_settings)
 
