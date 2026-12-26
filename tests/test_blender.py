@@ -385,6 +385,7 @@ o['count'] = 3""" % (ODD, ODD, ODD, ODD))
     time.sleep(0.2)
     phone.request("channel.set", {"subject": crate, "channel": "path:" + path, "value": 0.3})
     b.wait(lambda: abs(b.run("result = bpy.data.objects['Crate'].modifiers[0].width") - 0.3) < 1e-5)
+    time.sleep(0.2)  # until the take has a frame with it
     phone.request("take.cut")
     b.wait(lambda: "Crate" in b.run("result = S.notice"))
     assert b.run("""a = bpy.data.objects['Crate'].animation_data
