@@ -62,9 +62,9 @@ def settings(layout, p):
 
 class Control(bpy.types.PropertyGroup):
     """A number of an object that devices can put on a wheel."""
-    path: StringProperty()
-    low: FloatProperty(name="From")
-    high: FloatProperty(name="To")
+    path: StringProperty(override={"LIBRARY_OVERRIDABLE"})
+    low: FloatProperty(name="From", override={"LIBRARY_OVERRIDABLE"})
+    high: FloatProperty(name="To", override={"LIBRARY_OVERRIDABLE"})
 
 
 # -- operators ---------------------------------------------------------------
@@ -183,22 +183,14 @@ class MOTIONSTAGE_OT_look(_Op):
             context.region_data.view_perspective = "CAMERA"
 
 
-def path_of_button():
-    """(object, path) of the number under the mouse. Blender only tells through the clipboard."""
-    wm = bpy.context.window_manager
-    was = wm.clipboard
-    try:
-        if not bpy.ops.ui.copy_data_path_button.poll():
-            return None
-        bpy.ops.ui.copy_data_path_button(full_path=True)
-        full = wm.clipboard
-    finally:
-        wm.clipboard = was
-    for o in bpy.context.selected_objects + [bpy.context.object]:
-        for block, prefix in ((o, ""), (o and o.data, "data.")):
-            if block is not None and full.startswith(repr(block) + "."):
-                return o, prefix + full[len(repr(block)) + 1:]
-    return None
+def number_under_mouse(context):
+    """(object, path) of the number that was right-clicked."""
+    block, path, index = context.property or (None, "", -1)
+    for o in [context.object, *context.selected_objects]:
+        if o is not None and block is not None and block in (o, o.data):
+            path = path if block == o else ("data." + path).replace("data.[", "data[")
+            return o, path + ("[%d]" % index if index >= 0 else "")
+    return None, ""
 
 
 class MOTIONSTAGE_OT_control_add(_Op):
@@ -209,17 +201,24 @@ class MOTIONSTAGE_OT_control_add(_Op):
     path: StringProperty(options={"SKIP_SAVE"})
 
     def go(self, context):
-        o, path = (context.object, self.path) if self.path else path_of_button() or (None, "")
-        if o is None or sc.control(o, path) is None:
-            raise RuntimeError("Only numbers of the selected object, its light or its camera can go on stage")
+        o, path = (context.object, self.path) if self.path else number_under_mouse(context)
+        if o is None:
+            raise RuntimeError("Only numbers of the selected object, its modifiers, its light or its camera can go on stage")
+        if sc.has_wheel(o, path):
+            o.motionstage_exposed = True
+            self.report({"INFO"}, "%s is on stage and has a wheel for this" % o.name)
+            return
+        said, path = path, sc.keep(o, path)
+        if sc.control(o, path) is None:
+            raise RuntimeError("%s cannot go on stage.\nPick a single number of the object, its modifiers, its light or its camera, "
+                               "or a float property you added to the object" % said)
         if any(c.path == path for c in o.motionstage_controls):
             return
-        base, _, index = path.partition("[")
-        owner = o.path_resolve(base.rpartition(".")[0]) if "." in base else o
-        label = owner.bl_rna.properties[base.rpartition(".")[2]].name.replace("Euler ", "")
+        _, prop, index, _ = sc.find(o, path)
         c = o.motionstage_controls.add()
         c.path = path
-        c.name = label + (" " + "XYZW"[int(index[:-1])] if index and int(index[:-1]) < 4 else "")
+        axes = "WXYZ" if prop.subtype in {"QUATERNION", "AXISANGLE"} else "XYZW"
+        c.name = prop.name.replace("Euler ", "") + (" " + axes[index] if index is not None and index < 4 else "")
         c.low, c.high = sc.reach(o, path)
 
 
@@ -433,8 +432,9 @@ def register():
     for c in _CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Object.motionstage_exposed = BoolProperty(
-        name="On stage", description="Let devices see and move this object. Its custom float properties go on wheels")
-    bpy.types.Object.motionstage_controls = CollectionProperty(type=Control)
+        name="On stage", description="Let devices see and move this object. Its custom float properties go on wheels",
+        override={"LIBRARY_OVERRIDABLE"})
+    bpy.types.Object.motionstage_controls = CollectionProperty(type=Control, override={"LIBRARY_OVERRIDABLE", "USE_INSERTION"})
     bpy.types.UI_MT_button_context_menu.append(button_menu)
 
 

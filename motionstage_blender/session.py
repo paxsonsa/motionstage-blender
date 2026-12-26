@@ -20,7 +20,7 @@ from bpy.app.handlers import persistent
 
 from . import scene as sc
 from .motionstage import CallFailed, Host, HubProcess, LinkClosed
-from .views import Samples, View
+from .views import View, restore_samples
 
 HERE = pathlib.Path(__file__).parent
 CAN = ["pick", "track", "bake", "camera", "focus", "restart"]
@@ -46,7 +46,6 @@ class Session:
         self.error = ""
         self.pairing = None
         self.notice = ""
-        self.samples = Samples()
         self._reset()
 
     def _reset(self):
@@ -108,7 +107,8 @@ class Session:
             bpy.app.timers.register(tick, persistent=True)
 
     def stop(self):
-        self.samples.restore()
+        if self.views:
+            restore_samples()
         for v in self.views.values():
             v.free()
         if self.host:
@@ -241,7 +241,8 @@ class Session:
         if self.host.stage["timeline"]["state"] == "recording":
             self.touched.add(sid)
         sc.set_channel(o, scene, name, value)
-        known["value"] = sc.describe(o, scene)["channels"][name]["value"]
+        # Without its modifier, the number is gone.
+        known["value"] = sc.describe(o, scene)["channels"].get(name, known)["value"]
         self.dirty(sid)
 
     def cut(self, take_id, take):
@@ -476,16 +477,14 @@ class Session:
 
     def render_views(self, scene, now):
         wanted = self.host.stage["views"]
+        if self.views and not wanted:
+            restore_samples()
         for sid in [k for k in self.views if k not in wanted]:
             self.views.pop(sid).free()
         p = prefs()
         limit = int(p.max_height) if p else 1080
         for sid in wanted:
             self.views.setdefault(sid, View())
-        if wanted:
-            self.samples.lower(scene)
-        elif self.samples.own:
-            self.samples.restore()
         # The hub takes one picture at a time. Whoever has waited longest goes first, or a busy camera starves the rest.
         for sid, w in sorted(wanted.items(), key=lambda i: self.views[i[0]].due):
             v = self.views[sid]
@@ -557,17 +556,10 @@ def redraw():
 
 @persistent
 def _on_load(*_):
-    STAGE.samples.own.clear()
     if STAGE.on:
         STAGE.objects = sc.Directory()
         STAGE.unsaved = None
         STAGE.publish()
-
-
-@persistent
-def _before_save(*_):
-    # The file keeps the user's own setting. The next picture lowers it again.
-    STAGE.samples.restore()
 
 
 @persistent
@@ -588,15 +580,13 @@ def _on_change(_scene, depsgraph):
 
 def register():
     bpy.app.handlers.load_post.append(_on_load)
-    bpy.app.handlers.save_pre.append(_before_save)
     bpy.app.handlers.save_post.append(_on_save)
     bpy.app.handlers.depsgraph_update_post.append(_on_change)
 
 
 def unregister():
     STAGE.stop()
-    for handlers, f in ((bpy.app.handlers.load_post, _on_load), (bpy.app.handlers.save_pre, _before_save),
-                        (bpy.app.handlers.save_post, _on_save),
+    for handlers, f in ((bpy.app.handlers.load_post, _on_load), (bpy.app.handlers.save_post, _on_save),
                         (bpy.app.handlers.depsgraph_update_post, _on_change)):
         if f in handlers:
             handlers.remove(f)

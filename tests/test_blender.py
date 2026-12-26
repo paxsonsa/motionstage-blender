@@ -66,6 +66,7 @@ def test_dials_go_both_ways(b, phone):
 
 LOOK = "[a.spaces[0].shading for a in bpy.context.window_manager.windows[0].screen.areas if a.type=='VIEW_3D'][0].type='%s'"
 SAMPLES = "result = bpy.context.scene.eevee.taa_samples"
+DRAWN = "result = bpy.context.window_manager.windows[0].view_layer.depsgraph.scene_eval.eevee.taa_samples"
 
 
 @pytest.mark.parametrize("look", ["SOLID", "MATERIAL"])
@@ -290,6 +291,183 @@ result=[[f.data_path, f.array_index, len(f.keyframe_points), f.evaluate(1), f.ev
     assert ("location", 2) not in keyed, "only what changed is keyed"
 
 
+EDITOR = """w = bpy.context.window_manager.windows[0]
+a = next(a for a in w.screen.areas if a.type == 'PROPERTIES')
+r = next(r for r in a.regions if r.type == 'WINDOW')
+"""
+ODD = 'a "b".c[0]\\ \u00fc\u65e5'  # what people call things
+
+
+def hover(b, tab, path, index=-1, find=""):
+    """Put the mouse on a number in the Properties editor. Blender says which one it is over."""
+    b.run(EDITOR + "a.spaces[0].context, a.spaces[0].search_filter = %r, %r" % (tab, find))
+    x, top, low = b.run(EDITOR + "result = [r.x + r.width * 3 // 5, r.y + r.height, r.y]")
+    y = top
+
+    def step():
+        nonlocal y
+        y = y - 14 if y - 14 > low else top
+        b.run("bpy.context.window_manager.windows[0].event_simulate(type='MOUSEMOVE', value='NOTHING', x=%d, y=%d)" % (x, y))
+
+    b.wait(lambda: b.run(EDITOR + """with bpy.context.temp_override(window=w, area=a, region=r):
+    p = bpy.context.property
+    result = p and [p[1], p[2]]""") == [path, index], 15, every=step)
+    return x, y
+
+
+def put_on_stage(b, *where, **more):
+    """Right-click a number and take the last entry of Blender's menu, which is ours."""
+    x, y = hover(b, *where, **more)
+    for key in ("RIGHTMOUSE", "END", "RET"):
+        for value in ("PRESS", "RELEASE"):
+            b.run("bpy.context.window_manager.windows[0].event_simulate(type=%r, value=%r, x=%d, y=%d)" % (key, value, x, y))
+        time.sleep(0.2)
+
+
+def pick_object(b, name):
+    b.run("""o = bpy.data.objects[%r]
+bpy.context.view_layer.objects.active = o
+for x in bpy.context.view_layer.objects:
+    x.select_set(x == o)""" % name)
+    time.sleep(0.2)  # the editor shows its tabs after a redraw
+
+
+def step(b, way):
+    """Undo or redo, as from the keyboard."""
+    b.run("with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):\n    bpy.ops.ed.%s()" % way)
+
+
+WHEELS = "result = [[c.name, c.path] for c in bpy.context.object.motionstage_controls]"
+
+
+def test_a_right_click_puts_a_number_on_a_wheel(b, phone):
+    b.run("""for name, data in ((%r, bpy.data.lights.new(%r, 'SUN')), ('Box', bpy.data.objects['Cube'].data.copy())):
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, data))
+o = bpy.data.objects['Box']
+o.modifiers.new(%r, 'BEVEL').width = 0.1
+o.constraints.new('LIMIT_DISTANCE')
+o[%r] = 0.5
+o['count'] = 3""" % (ODD, ODD, ODD, ODD))
+    esc = b.run("result = bpy.utils.escape_identifier(%r)" % ODD)
+    channels = lambda name: next((s["channels"] for s in phone.stage["subjects"].values() if s["name"] == name), {})
+
+    pick_object(b, ODD)
+    put_on_stage(b, "DATA", "energy")
+    b.wait(lambda: channels(ODD).get("energy", {}).get("max") == 10)
+    put_on_stage(b, "DATA", "angle")
+    b.wait(lambda: b.run(WHEELS) == [["Angle", "data.angle"]])
+    b.wait(lambda: channels(ODD).get("path:data.angle", {}).get("unit") == "°")
+
+    # The lens is on a wheel already. A second one would key over what the first one did.
+    pick_object(b, "Camera")
+    put_on_stage(b, "DATA", "lens")
+    put_on_stage(b, "DATA", "clip_end")
+    b.wait(lambda: b.run(WHEELS) == [["Clip End", "data.clip_end"]])
+
+    pick_object(b, "Box")
+    put_on_stage(b, "OBJECT", "delta_location", 1, find="Delta")
+    b.wait(lambda: [w[1] for w in b.run(WHEELS)] == ["delta_location[1]"])
+    # A float property of the object gets the same wheel as from "Put on stage".
+    put_on_stage(b, "OBJECT", '["%s"]' % esc, find="count")
+    b.wait(lambda: "prop:" + ODD in channels("Box"))
+    assert len(b.run(WHEELS)) == 1
+
+    # A modifier keeps its wheel when it gets another name, and so do its takes.
+    put_on_stage(b, "MODIFIER", 'modifiers["%s"].width' % esc)
+    b.wait(lambda: len(b.run(WHEELS)) == 2)
+    label, path = b.run(WHEELS)[1]
+    assert label == "Width"
+    b.wait(lambda: channels("Box").get("path:" + path, {}).get("value") == pytest.approx(0.1))
+    b.run("o = bpy.data.objects['Box']; o.modifiers[0].name = 'Soft \"edge\"'; o.name = 'Crate'")
+    crate = b.wait(lambda: next((k for k, s in phone.stage["subjects"].items() if s["name"] == "Crate"), None))
+    phone.request("rig.grab", {"subject": sid(b)})
+    phone.request("take.record")
+    time.sleep(0.2)
+    phone.request("channel.set", {"subject": crate, "channel": "path:" + path, "value": 0.3})
+    b.wait(lambda: abs(b.run("result = bpy.data.objects['Crate'].modifiers[0].width") - 0.3) < 1e-5)
+    phone.request("take.cut")
+    b.wait(lambda: "Crate" in b.run("result = S.notice"))
+    assert b.run("""a = bpy.data.objects['Crate'].animation_data
+curves = a.action.layers[0].strips[0].channelbag(a.action_slot).fcurves
+result = [[c.data_path, round(c.keyframe_points[-1].co.y, 4)] for c in curves]""") == [['modifiers["Soft \\"edge\\""].width', 0.3]]
+
+    # What cannot go on a wheel says so.
+    for where, why in ((("CONSTRAINT", 'constraints["Limit Distance"].distance'), "constraints"), (("OBJECT", '["count"]', -1, "count"), "count"),
+                       (("WORLD", "mist_settings.start", -1, "Mist"), "Only numbers of the selected object")):
+        hover(b, *where)
+        said = b.run(EDITOR + """with bpy.context.temp_override(window=w, area=a, region=r):
+    try:
+        result = str(bpy.ops.motionstage.control_add())
+    except RuntimeError as e:
+        result = str(e)""")
+        assert why in said and "on stage" in said and "Traceback" not in said, said
+    assert len(b.run(WHEELS)) == 2
+
+    # Undo takes the last wheel away, redo brings it back.
+    put_on_stage(b, "MODIFIER", 'modifiers["Soft \\"edge\\""].segments')
+    b.wait(lambda: len(b.run(WHEELS)) == 3)
+    step(b, "undo")
+    b.wait(lambda: len(b.run(WHEELS)) == 2)
+    step(b, "redo")
+    b.wait(lambda: len(b.run(WHEELS)) == 3)
+
+
+def test_a_wheel_does_not_spoil_a_take(b, phone):
+    b.run("""cube = bpy.data.objects['Cube'].data.copy()
+o = bpy.data.objects.new('Cart', cube)
+c = bpy.data.objects.new('Old camera', bpy.data.cameras.new('Old camera'))
+for x in (o, c):
+    bpy.context.scene.collection.objects.link(x)
+o.rotation_mode = 'QUATERNION'
+o.modifiers.new('Edge', 'BEVEL').width = 0.1
+bpy.context.view_layer.objects.active = o
+for path in ('location[0]', 'rotation_quaternion[0]', 'modifiers["Edge"].width'):
+    bpy.ops.motionstage.control_add(path=path)
+c.motionstage_controls.add().path = 'data.lens'  # from a file that was saved before the lens had only one wheel
+bpy.context.view_layer.objects.active = c
+bpy.ops.motionstage.control_add(path='data.sensor_width')""")
+    of = lambda name: next(((k, s["channels"]) for k, s in phone.stage["subjects"].items() if s["name"] == name), (None, {}))
+    b.wait(lambda: "path:data.sensor_width" in of("Old camera")[1] and len(of("Cart")[1]) == 3)
+    assert "path:data.lens" not in of("Old camera")[1]
+    cart, wheels = of("Cart")
+    assert wheels["path:rotation_quaternion[0]"]["label"].endswith("W")
+    width = next(k for k in wheels if k.endswith("width"))
+    # Blender has no keyframes for the field of view.
+    assert "cannot go on stage" in b.run("""try:
+    result = str(bpy.ops.motionstage.control_add(path='data.angle'))
+except RuntimeError as e:
+    result = str(e)""")
+
+    # The poses count, also for an axis that has a wheel.
+    phone.request("rig.grab", {"subject": cart})
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    phone.request("timeline.seek", {"frame": 1})
+    phone.request("take.record")
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 1.0, every=lambda: (phone.pose((time.monotonic() - t0, 1.5, 0)), time.sleep(0.01)))
+    phone.request("take.cut")
+    b.wait(lambda: "Cart" in b.run("result = S.notice"))
+    first, last = b.run("""a = bpy.data.objects['Cart'].animation_data
+curve = a.action.layers[0].strips[0].channelbag(a.action_slot).fcurves.find('location', index=0)
+result = [curve.keyframe_points[0].co.y, curve.keyframe_points[-1].co.y]""")
+    assert last - first > 0.7
+    phone.request("rig.release")
+
+    # Somebody removes the modifier while a device turns its wheel. Everything else goes on.
+    turn = lambda: (phone.notify("channel.set", {"subject": cart, "channel": width, "value": 0.1 + time.monotonic() % 1 / 10}), time.sleep(0.01))
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 0.3, every=turn)
+    b.run("bpy.data.objects['Cart'].modifiers.clear()")
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 0.5, every=turn)
+    phone.request("channel.set", {"subject": of("Old camera")[0], "channel": "focal", "value": 61})
+    b.wait(lambda: b.run("result = bpy.data.cameras['Old camera'].lens") == 61, 2)
+    b.run("for n in ('Cart', 'Old camera'): bpy.data.objects.remove(bpy.data.objects[n])")
+    b.wait(lambda: of("Cart")[0] is None and of("Old camera")[0] is None)
+    phone.request("rig.grab", {"subject": sid(b)})
+
+
 def test_the_last_take_does_not_pull_focus_during_the_next(b, phone):
     cam = sid(b)
     phone.request("channel.set", {"subject": cam, "channel": "focal", "value": 28})
@@ -387,25 +565,80 @@ bpy.ops.motionstage.page()""")
     assert status == 206 and movie[4:8] == b"ftyp"
 
 
+def test_undo_and_files_keep_the_users_own_samples(b, phone):
+    """Steps made while somebody watched must not bring the few samples of the live view along."""
+    cam = sid(b)
+    nudge = "bpy.context.view_layer.objects.active = bpy.data.objects['Cube']\nbpy.ops.transform.translate('EXEC_DEFAULT', True, value=(0.1, 0, 0))"
+
+    def watch(on):
+        for v in list(phone.stage["views"]):
+            phone.request("view.close", {"subject": v})
+        if on:
+            phone.request("view.open", {"subject": cam, "height": 240, "fps": 10})
+
+    def saved():
+        f = str(b.box / "samples.blend")
+        return b.run("""bpy.ops.wm.save_as_mainfile(filepath=%r, copy=True)
+with bpy.data.libraries.load(%r, link=True) as (there, here):
+    here.scenes = there.scenes[:1]
+result = here.scenes[0].eevee.taa_samples
+bpy.data.libraries.remove(here.scenes[0].library)""" % (f, f))
+
+    watch(False)
+    b.run("bpy.context.scene.eevee.taa_samples = 32; bpy.ops.ed.undo_push(message='Samples')")
+    b.wait(lambda: b.run(DRAWN) == 32)
+    watch(True)
+    b.wait(lambda: b.run(DRAWN) == 4)
+    b.run(nudge)
+    watch(False)
+    b.wait(lambda: b.run(DRAWN) == 32)
+    b.run(nudge)
+    for way in ("undo", "undo", "redo", "redo", "undo"):
+        step(b, way)
+        assert b.run(SAMPLES) == 32, "after " + way
+        time.sleep(0.1)
+        assert b.run(DRAWN) == 32, "after " + way
+    assert saved() == 32
+    # The same while somebody is still watching, and the live view stays quick.
+    watch(True)
+    b.wait(lambda: b.run(DRAWN) == 4)
+    for way in ("undo", "redo"):
+        step(b, way)
+        b.wait(lambda: b.run(DRAWN) == 4)
+        assert b.run(SAMPLES) == 32, "after " + way
+    assert saved() == 32
+    # Any number is the user's to pick, before or during, even the one we use.
+    for n in (20, 4, 16):
+        b.run("bpy.context.scene.eevee.taa_samples = %d" % n)
+        b.wait(lambda: b.run(DRAWN) == 4)
+        watch(False)
+        b.wait(lambda: b.run(DRAWN) == n)
+        assert b.run(SAMPLES) == n
+        watch(True)
+    watch(False)
+
+
 def test_saving_moves_takes_next_to_the_file_and_reload_keeps_working(b, phone):
     f = b.box / "shot" / "scene.blend"
     f.parent.mkdir(exist_ok=True)
     before, count = sid(b), len(phone.stage["takes"])
+    wheels = lambda: sorted(c for s in phone.stage["subjects"].values() for c in s["channels"] if c.startswith("path:"))
+    had = wheels()
     # Fewer samples while somebody watches, and the user's own number in the file.
     phone.request("view.open", {"subject": before, "height": 240, "fps": 10})
-    b.wait(lambda: b.run(SAMPLES) == 4)
+    b.wait(lambda: b.run(DRAWN) == 4)
     b.run("bpy.ops.wm.save_as_mainfile(filepath=%r)" % str(f))
     assert len(list((f.parent / "motionstage_takes").glob("*.mstake"))) == len(phone.stage["takes"])
     movies = sum(len(t["films"]) for t in phone.stage["takes"].values())
     assert movies and len(list((f.parent / "motionstage_takes").glob("*.mp4"))) == movies
     b.wait(lambda: phone.stage["name"] == "scene" and len(phone.stage["takes"]) == count)
-    b.wait(lambda: b.run(SAMPLES) == 4)
+    b.wait(lambda: b.run(DRAWN) == 4)
     for v in [k for k, s in phone.stage["subjects"].items() if s["kind"] == "camera"]:
         phone.request("view.close", {"subject": v})
-    b.wait(lambda: b.run(SAMPLES) == 16)
+    b.wait(lambda: b.run(DRAWN) == 16)
     b.run("bpy.ops.wm.open_mainfile(filepath=%r)" % str(f))
     assert b.run(SAMPLES) == 16
-    b.wait(lambda: before in phone.stage["subjects"] and len(phone.stage["takes"]) == count)
+    b.wait(lambda: before in phone.stage["subjects"] and len(phone.stage["takes"]) == count and wheels() == had)
     assert sid(b) == before
 
 

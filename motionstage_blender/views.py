@@ -19,35 +19,28 @@ def find_view3d():
     return best[1:] if best else None
 
 
-class Samples:
+FEW = 4
+
+
+def lower_samples(depsgraph):
     """Keeps EEVEE quick while somebody watches.
 
     Blender works through every viewport sample again for each picture of a moving camera, 16 unless the
     user changed it. Four look the same on a device and take a fifth of the time. Changing the setting
     makes EEVEE start over, so it stays down for as long as somebody watches instead of for each picture.
+
+    This is the copy of the scene that Blender draws from. The scene itself keeps the user's number,
+    or ours would end up in undo steps and saved files.
     """
+    ee = getattr(depsgraph.scene_eval, "eevee", None)
+    # Blender makes a new copy now and then, so look every time.
+    if hasattr(ee, "taa_samples") and not 0 < ee.taa_samples <= FEW:  # 0 never stops sampling
+        ee.taa_samples = FEW
 
-    FEW = 4
 
-    def __init__(self):
-        self.own = {}
-
-    def lower(self, scene):
-        ee = getattr(scene, "eevee", None)
-        if not hasattr(ee, "taa_samples"):
-            return
-        n = self.own.setdefault(scene.name, ee.taa_samples)
-        # An undo can bring the old number back, so look every time. Any other number is the user's choice.
-        if ee.taa_samples == n and not 0 < n <= self.FEW:  # 0 never stops sampling
-            ee.taa_samples = self.FEW
-
-    def restore(self):
-        for name, n in self.own.items():
-            s = bpy.data.scenes.get(name)
-            # Leave it when the user picked another number meanwhile.
-            if s and s.eevee.taa_samples == self.FEW:
-                s.eevee.taa_samples = n
-        self.own.clear()
+def restore_samples():
+    for s in bpy.data.scenes:
+        s.update_tag()  # makes the copies anew
 
 
 class View:
@@ -107,6 +100,7 @@ class View:
         w, h = self.resize(height, aspect)
         layer = window.view_layer
         depsgraph = layer.depsgraph
+        lower_samples(depsgraph)
         overlays = space.overlay.show_overlays
         if clean and overlays:
             space.overlay.show_overlays = False

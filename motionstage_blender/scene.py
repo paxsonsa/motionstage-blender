@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reading, moving and keying Blender objects. Knows nothing about networking."""
 import math
+import re
 import uuid
 
 import bpy
@@ -111,26 +112,62 @@ def describe(o, scene):
                                         "min": lo, "max": hi, "unit": ""}
     for c in o.motionstage_controls:
         at = control(o, c.path)
-        if at:
+        if at and not has_wheel(o, c.path):  # older files can have both
             s["channels"]["path:" + c.path] = {"label": c.name, "value": tidy(at[0]() * at[2]), "min": c.low, "max": c.high, "unit": at[3]}
     return s
 
 
+def has_wheel(o, path):
+    """Whether a number is on a wheel by itself while its object is on stage. With two, a take would not know which one counts."""
+    own = {"CAMERA": ("data.lens", "data.dof.aperture_fstop", "data.dof.focus_distance"), "LIGHT": ("data.energy",)}
+    return path in own.get(o.type, ()) or any(isinstance(v, float) and path in (k, '["%s"]' % bpy.utils.escape_identifier(k)) for k, v in o.items())
+
+
+def _modifiers(o):
+    """How paths of modifiers start: in Blender, and as we remember them. A modifier's number outlives its name."""
+    return [('modifiers["%s"].' % bpy.utils.escape_identifier(m.name), "modifiers[#%d]." % m.persistent_uid)
+            for m in o.modifiers if hasattr(m, "persistent_uid")]
+
+
+def keep(o, path):
+    """The path to remember for a path from Blender."""
+    for theirs, ours in _modifiers(o):
+        if path.startswith(theirs):
+            return ours + path[len(theirs):]
+    return path
+
+
+def find(o, path):
+    """(owner, property, index or None, path in Blender without the index) for a path we remember, or None."""
+    if '"' in path:
+        return None  # it goes by a name, such as a constraint's, and would break with the next rename
+    for theirs, ours in _modifiers(o):
+        if path.startswith(ours):
+            path = theirs + path[len(ours):]
+            break
+    m = re.fullmatch(r"(?:(.+)\.)?(\w+)(?:\[(\d+)\])?", path)
+    try:
+        owner = o.path_resolve(m[1]) if m[1] else o
+        return owner, owner.bl_rna.properties[m[2]], m[3] and int(m[3]), path[:m.end(2)]
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return None
+
+
 def control(o, path):
-    """Any number of an object or its data, such as `rotation_euler[0]` or `data.energy`.
+    """Any number of an object, its modifiers or its data, such as `rotation_euler[0]` or `data.energy`.
 
     Returns (get, set, shown per stored, unit), or None when there is no such number.
     """
-    base, _, index = path.partition("[")
-    index = int(index[:-1]) if index else None
-    owner, _, name = base.rpartition(".")
-    try:
-        block = o.path_resolve(owner) if owner else o
-        prop = block.bl_rna.properties[name]
-        value = getattr(block, name) if index is None else getattr(block, name)[index]
-    except (KeyError, ValueError, AttributeError, IndexError):
+    at = find(o, path)
+    if at is None:
         return None
-    if prop.type not in {"FLOAT", "INT"} or not isinstance(value, (int, float)):
+    block, prop, index, _ = at
+    name = prop.identifier
+    try:
+        value = getattr(block, name) if index is None else getattr(block, name)[index]
+    except (AttributeError, IndexError, TypeError):
+        return None
+    if prop.type not in {"FLOAT", "INT"} or prop.is_readonly or not prop.is_animatable or not isinstance(value, (int, float)):
         return None
     whole = prop.type == "INT"
 
@@ -148,7 +185,7 @@ def control(o, path):
 def reach(o, path):
     """A useful range for a wheel: the property's own, or one around where it is now."""
     get, _, k, _ = control(o, path)
-    prop = (o.path_resolve(path.rpartition(".")[0]) if "." in path else o).bl_rna.properties[path.rpartition(".")[2].partition("[")[0]]
+    prop = find(o, path)[1]
     lo, hi, v = prop.soft_min * k, prop.soft_max * k, get() * k
     if k != 1.0 and hi - lo > 360:
         return -180.0, 180.0
@@ -315,8 +352,8 @@ def _home(o, scene, name):
         at = control(o, name[5:])
         if at is None:
             return None
-        path, _, index = name[5:].partition("[")
-        return path.startswith("data."), path.removeprefix("data."), int(index[:-1]) if index else 0, 1.0 / at[2]
+        _, _, index, path = find(o, name[5:])
+        return path.startswith("data."), path.removeprefix("data."), index or 0, 1.0 / at[2]
     if o.type == "CAMERA":
         return {"focal": (True, "lens", 0, 1.0), "fstop": (True, "dof.aperture_fstop", 0, 1.0),
                 "focus": (True, "dof.focus_distance", 0, unit(scene))}.get(name)
@@ -358,6 +395,8 @@ def bake(o, scene, take, track):
         path = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(mode, "rotation_euler")
         mine += [(path, i, [v[i] for v in rot]) for i in range(len(rot[0]))]
     for name, values in track.get("channels", {}).items():
+        if posed and name.startswith(("path:location[", "path:rotation_")):
+            continue  # the poses have it
         home = _home(o, scene, name)
         if home and values:
             on_data, path, index, k = home

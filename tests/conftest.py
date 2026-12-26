@@ -25,7 +25,7 @@ class Blender:
         env = dict(os.environ, BLENDER_USER_RESOURCES=str(box / "res"), MS_BOX=str(box), MOTIONSTAGE_DATA=str(box / "data"))
         self.log = open(box / "blender.log", "w")
         boot = str(pathlib.Path(__file__).with_name("boot.py"))
-        self.proc = subprocess.Popen([BLENDER, "--factory-startup", "--no-window-focus", "-p", "40", "40", "1200", "760",
+        self.proc = subprocess.Popen([BLENDER, "--factory-startup", "--no-window-focus", "--enable-event-simulate", "-p", "40", "40", "1200", "760",
                                       "--python", boot], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.links = []
         self.asking = False
