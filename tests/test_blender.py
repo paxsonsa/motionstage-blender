@@ -633,6 +633,48 @@ other.data.dof.focus_object = bpy.data.objects['Van']""")
     b.wait(lambda: not called(phone, "Van"))
 
 
+def test_a_device_sees_what_somebody_plays_or_drags_in_blender(b, phone, pictures):
+    """Also when nothing but the frame changes, and without more work for Blender's own viewport."""
+    b.run("""prop('Van', 0)
+import builtins
+builtins.shown = shown = []
+builtins.viewport = bpy.types.SpaceView3D.draw_handler_add(lambda: shown.append(bpy.context.scene.frame_current), (), 'WINDOW', 'POST_PIXEL')""")
+    phone.request("timeline.seek", {"frame": 1})
+    b.wait(lambda: called(phone, "Van") and b.run("result = bpy.context.scene.frame_current") == 1)
+    time.sleep(0.5)
+    got = []
+    phone.on_video = got.append
+    pictures()
+    b.run("shown.clear()\n" + PLAY)
+    time.sleep(1.5)
+    b.run(PLAY)
+    seen, shown = pictures(), b.run("result = list(shown)")
+    played = len(set(shown))
+    print("Blender played %d frames in %d draws, %d of them drawn for the device, %d arrived" % (played, len(shown), len({f for f, _ in seen}), len(got)))
+    assert played > 10 and len({f for f, _ in seen}) >= 0.8 * played and len(got) > 8
+    assert len(shown) < 1.5 * played
+
+    x, y, width = b.run("""w = bpy.context.window_manager.windows[0]
+a = next(a for a in w.screen.areas if a.type == 'DOPESHEET_EDITOR')
+r = next(r for r in a.regions if r.type == 'WINDOW')
+result = [r.x, r.y + r.height - 12, r.width]""")
+    mouse = lambda kind, value, k: b.run("bpy.context.window_manager.windows[0].event_simulate(type=%r, value=%r, x=%d, y=%d)" % (kind, value, x + k * width, y))
+    mouse("MOUSEMOVE", "NOTHING", 0.2)
+    mouse("LEFTMOUSE", "PRESS", 0.2)
+    for i in range(20):
+        mouse("MOUSEMOVE", "NOTHING", 0.2 + 0.02 * i)
+        time.sleep(0.04)
+    mouse("LEFTMOUSE", "RELEASE", 0.58)
+    time.sleep(0.3)
+    dragged = pictures()
+    assert len({f for f, _ in dragged}) > 10
+    assert dragged[-1][0] == b.run("result = bpy.context.scene.frame_current") > 20
+    away = [(f, at["Van"][0]) for f, at in [*seen, dragged[-1]] if abs(at["Van"][0] - f / 10) > 1e-3]
+    assert not away, "%d of %d pictures" % (len(away), len(seen))
+    b.run("bpy.types.SpaceView3D.draw_handler_remove(viewport, 'WINDOW')\nbpy.data.objects.remove(bpy.data.objects['Van'])")
+    b.wait(lambda: not called(phone, "Van"))
+
+
 def test_what_a_device_holds_does_not_jump_to_its_animation(b, phone, pictures):
     """Whoever moves the timeline. Also with keys of its own, on a moving parent, and on something that hangs on what another hand holds."""
     second = Device(b.run("result = S.host.request('hub.pairing')['url']"), "Second phone")

@@ -494,7 +494,6 @@ class Session:
         finally:
             self.applying = False
         self.frame = scene.frame_current
-        self.dirty()
 
     def after_frame(self, scene):
         """The new frame put everything on its curves. What a device has in hand goes back, and what the open take moves goes where it is in this frame.
@@ -634,8 +633,15 @@ def _on_frame(scene, depsgraph):
     """Runs for every new frame. Blender evaluates what this changes before anybody draws or reads it."""
     if not STAGE.on or depsgraph.mode != "VIEWPORT" or scene != bpy.context.scene:  # a final render has its own copy of the scene
         return
-    if STAGE.applying or by_hand():
+    STAGE.dirty()  # _on_change does not run for these
+    if STAGE.applying:
         STAGE.after_frame(scene)
+    elif by_hand():
+        STAGE.after_frame(scene)
+        if STAGE.views:
+            # The pictures come before the viewport. They hide its overlays for a moment, and Blender would draw it a second time.
+            bpy.app.timers.unregister(tick)
+            bpy.app.timers.register(tick, persistent=True)
     else:
         STAGE.slipped = True  # it may be an export or a script that wants the keys, so wait until it is done
 
