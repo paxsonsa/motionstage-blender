@@ -25,6 +25,7 @@ from .views import View, active_window, restore_samples
 HERE = pathlib.Path(__file__).parent
 CAN = ["pick", "track", "bake", "camera", "focus", "restart"]
 PULL = 6.0  # how briskly auto focus moves, per second
+RENDERING = "Blender is rendering. Try again when it is done"
 
 
 def prefs():
@@ -80,6 +81,7 @@ class Session:
         self.seq = 0
         self.no_viewport = False
         self.applying = False
+        self.busy = None  # why Blender cannot show another frame right now
         self.keying = False  # we may go through the frames of the scene ourselves
         self.to_key = []  # takes that get their keys by themselves
         self.again = False  # the hub page asked for a fresh hub
@@ -192,6 +194,8 @@ class Session:
 
     def send_poses(self, scene, only=None, t=None):
         """Tell the hub about objects that Blender moved, so grabbing one starts in the right place."""
+        if self.busy and self.rolled:
+            return  # nothing goes on in Blender, and the take is about to end
         frame = scene.frame_current
         t = self.host.time_of(frame) if t is None else t  # Blender shows a frame a while after the timeline got there
         for sid in self.known if only is None else only:
@@ -304,7 +308,7 @@ class Session:
 
     def cut(self, take_id, take):
         p, scene, n = prefs(), bpy.context.scene, take["frames"] - 1
-        if not self.taping() and scene.frame_current < take["start"] + n:  # it ended before we got to its last frame
+        if not self.busy and not self.taping() and scene.frame_current < take["start"] + n:  # it ended before we got to its last frame
             self.show(scene, int(take["start"]) + n)
             self.send_poses(scene, t=int(self.rolled + n / take["fps"] * 1e6))
         self.rolled = 0
@@ -335,6 +339,8 @@ class Session:
         if method == "host.bake":
             return {"objects": self.bake(p.get("take"))}
         if method == "host.camera":
+            if sc.rendering():
+                raise CallFailed("busy", RENDERING)
             o = sc.add_camera(scene, self.objects.get(p.get("from")))
             bpy.context.view_layer.update()
             self.scan(scene)
@@ -357,6 +363,8 @@ class Session:
 
     def bake(self, take_id):
         """Turn a take into actions. Returns the names of the keyed objects."""
+        if sc.rendering():
+            raise CallFailed("busy", RENDERING)  # new actions and objects can crash it
         scene = bpy.context.scene
         take = self.host.request("take.get", {"take": take_id})
         found = [(o, track) for sid, track in take["subjects"].items()
@@ -364,8 +372,6 @@ class Session:
         self.keying = True
         try:
             done = [o.name for o in sc.bake(scene, take, found)]
-        except sc.Rendering:
-            raise CallFailed("busy", "Blender is rendering. Try again when it is done") from None
         finally:
             self.keying = False
         if not done:
@@ -395,6 +401,7 @@ class Session:
             return None
         now = time.perf_counter()  # monotonic only moves every 16 ms on Windows
         scene = bpy.context.scene
+        self.look_busy()  # first, because a take that has just ended wants its last frame
         host.poll()
         if self.again:
             self.restart()
@@ -558,7 +565,19 @@ class Session:
         if say:
             self.host.notify("focus.set", dict(say, subject=sid))
 
+    def look_busy(self):
+        """A new frame during a render ends the render or crashes Blender, whose own play button does not work then either.
+
+        Pictures for a device go on, and so does moving things by hand, which is as safe as moving them in Blender itself.
+        """
+        busy = RENDERING if sc.rendering() else None
+        if busy != self.busy:
+            self.busy = busy
+            self.host.notify("stage.busy", {"why": busy})  # this ends a running take, and it is kept
+
     def run_timeline(self, scene, now):
+        if self.busy:
+            return  # the frame of the scene is the one that renders
         t = self.host.stage["timeline"]
         want = int(self.host.frame_now())
         have = scene.frame_current

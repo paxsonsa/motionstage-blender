@@ -382,10 +382,6 @@ def animated(o):
     return any(b is not None and b.animation_data and b.animation_data.action for b in (o, o.data))
 
 
-class Rendering(Exception):
-    """Blender renders, and these keys have to wait until it is done."""
-
-
 def rendering():
     return bpy.app.is_job_running("RENDER")
 
@@ -399,8 +395,6 @@ def bake(scene, take, found):
     """
     in_take = {o for o, _ in found}
     ride = {o: track for o, track in found if track["pose"] and _may_move(o.parent, o.parent_type, in_take)}
-    if ride and rendering():
-        raise Rendering  # to add and remove objects while a render goes on can crash Blender
     keys = {o: _key_values(o, scene, take, track) for o, track in found}  # first, because a lens or a wheel can drive the parent
     for o, track in found:
         if track["pose"] and o not in ride:

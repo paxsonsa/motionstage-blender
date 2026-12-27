@@ -1114,33 +1114,72 @@ o.parent, o.location = prop('Bus', 1, keys=False), (0, 1, 1)""")
     b.wait(lambda: not called(phone, "Lodger"))
 
 
-def test_keys_wait_while_blender_renders(b, phone, pictures):
-    """To look where a parent goes, the add-on makes and removes a scene, and in the middle of a render that can crash Blender."""
+def test_a_render_goes_on_and_no_take_is_lost(b, phone, pictures):
+    """A new frame, a new object or new keys during a render end it or crash Blender. To look through a camera and to move it does no harm."""
     b.run(AUTO_KEY % True)
-    b.run("o = bpy.data.objects.new('Pilot', bpy.data.cameras.new('Pilot'))\nbpy.context.scene.collection.objects.link(o)\no.parent = prop('Plane', 1)")
-    b.run("import builtins\nbuiltins.rendering, sc.rendering = sc.rendering, lambda: True")
+    b.run("""import builtins, tempfile
+o = bpy.data.objects.new('Pilot', bpy.data.cameras.new('Pilot'))
+bpy.context.scene.collection.objects.link(o)
+o.parent = prop('Plane', 1)
+s, r = bpy.context.scene, bpy.context.scene.render
+builtins.settings = [(s, "frame_end", s.frame_end), (bpy.context.preferences.view, "render_display_type", "WINDOW")]
+builtins.settings += [(r, k, getattr(r, k)) for k in ("engine", "filepath", "resolution_percentage")]
+bpy.context.preferences.view.render_display_type = "NONE"
+s.frame_end, r.engine, r.filepath, r.resolution_percentage = 200, "BLENDER_WORKBENCH", tempfile.mkdtemp() + "/", 25""")
     pilot = b.wait(lambda: called(phone, "Pilot"))
-    takes = []
-    for x in (1, 2):
-        phone.request("rig.grab", {"subject": pilot})
-        phone.pose((x, 1.5, 0))
-        phone.request("rig.engage", {"on": True})
-        phone.request("take.record")
-        t0 = time.monotonic()
-        b.wait(lambda: time.monotonic() - t0 > 0.3, every=lambda: phone.pose((x, 1.5, 0)))
-        takes.append(phone.request("take.cut")["id"])
-        phone.request("rig.release")
-        b.wait(lambda: takes[-1] in phone.stage["takes"])
-    with pytest.raises(CallFailed, match="rendering"):
-        phone.request("host.bake", {"take": takes[0]})
-    keyed = "a = bpy.data.objects['Pilot'].animation_data\nresult = [a and a.action and a.action.name, len(bpy.data.scenes)]"
-    assert b.run(keyed)[0] is None
-    b.run("sc.rendering = rendering")
-    b.wait(lambda: all(phone.stage["takes"][t]["sent"] for t in takes))
-    assert b.run(keyed) == [phone.stage["takes"][takes[1]]["name"] + " Pilot", 1], "the last take is on the timeline"
-    for take in takes:
-        phone.request("take.drop", {"take": take})
-    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Plane', 'Pilot')]")
+    phone.request("timeline.seek", {"frame": 5})
+    phone.request("view.close", {"subject": sid(b)})
+    phone.request("view.open", {"subject": pilot, "height": 240, "fps": 30})
+    phone.request("rig.grab", {"subject": pilot})
+    t0 = time.monotonic()
+
+    def walk():
+        phone.pose((math.sin(time.monotonic() - t0), 1.5, 0))
+        time.sleep(1 / 90)
+
+    walk()
+    phone.request("rig.engage", {"on": True})
+    phone.request("take.record")
+    b.wait(lambda: time.monotonic() - t0 > 0.5, every=walk)
+    b.run("with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):\n    bpy.ops.render.render('INVOKE_DEFAULT', animation=True)")
+    b.wait(lambda: phone.stage["host"].get("busy") and phone.stage["timeline"]["state"] == "stopped", every=walk)
+    take = max(phone.stage["takes"], key=lambda t: phone.stage["takes"][t]["number"])
+    assert phone.stage["takes"][take]["frames"] > 8 and not phone.stage["takes"][take]["sent"]
+    for call, p in (("take.record", {}), ("take.play", {"take": take}), ("timeline.play", {}), ("timeline.seek", {"frame": 9}), ("host.bake", {"take": take}), ("host.camera", {})):
+        with pytest.raises(CallFailed, match="Blender is rendering. Try again") as e:
+            phone.request(call, p)
+        assert e.value.code == "busy"
+    pictures()
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 0.6, every=walk)
+    seen = [at["Pilot"][0] for _, at in pictures()]
+    assert b.run("result = bpy.app.is_job_running('RENDER')"), "it was too quick to test anything"
+    assert len(seen) > 8 and len({round(x, 3) for x in seen}) > 8, "the picture stands still"
+
+    b.wait(lambda: phone.stage["takes"][take]["sent"], 30, every=walk)  # the keys have waited for the end
+    assert "busy" not in phone.stage["host"]
+    assert b.run("import os\nresult = len(os.listdir(bpy.context.scene.render.filepath))") == 200
+    assert b.run("result = bpy.data.objects['Pilot'].animation_data.action.name") == phone.stage["takes"][take]["name"] + " Pilot"
+    phone.request("take.drop", {"take": take})
+
+    # It starts in the moment in which somebody ends a take, and Blender is behind.
+    b.run("import tempfile\nbpy.context.scene.frame_end, bpy.context.scene.render.filepath = 40, tempfile.mkdtemp() + '/'")
+    phone.request("take.record")
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 0.5, every=walk)
+    b.run("""def go():
+    time.sleep(0.4)
+    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+        bpy.ops.render.render('INVOKE_DEFAULT', animation=True)
+bpy.app.timers.register(go)""")
+    time.sleep(0.2)
+    take = phone.request("take.cut")["id"]
+    b.wait(lambda: phone.stage["takes"][take]["sent"], 30, every=walk)
+    assert b.run("import os\nresult = len(os.listdir(bpy.context.scene.render.filepath))") == 40
+    phone.request("take.drop", {"take": take})
+    phone.request("rig.release")
+    phone.request("view.close", {"subject": pilot})
+    b.run("[setattr(*x) for x in settings]\n[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Plane', 'Pilot')]")
     phone.request("rig.grab", {"subject": sid(b)})
 
 
