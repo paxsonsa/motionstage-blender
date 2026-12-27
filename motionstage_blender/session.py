@@ -501,12 +501,12 @@ class Session:
         found = [(sc.depth(o), o, self.poses[k]) for k in sids if (o := self.objects.get(k)) is not None]
         placed, level = set(), 0
         for depth, o, pose in sorted(found, key=lambda f: f[0]):
-            if placed and depth > level and o.parent not in placed:
+            if placed and depth > level and (o.parent not in placed or sc.guided(o.parent)):
                 bpy.context.view_layer.update()  # its parent may hang on one of those, and has to move along first
                 level = depth
             sc.set_pose(o, scene, pose[:3], pose[3:])
             placed.add(o)
-        if level:
+        if level or any(sc.guided(o) for o in placed):
             bpy.context.view_layer.update()  # or the next picture shows it halfway
 
     def follow_focus(self, scene, now):

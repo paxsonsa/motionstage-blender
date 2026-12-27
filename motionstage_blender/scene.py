@@ -382,6 +382,11 @@ def animated(o):
     return any(b is not None and b.animation_data and b.animation_data.action for b in (o, o.data))
 
 
+def guided(o):
+    """Whether Blender has the last word on where this goes."""
+    return bool(o.constraints or o.animation_data and o.animation_data.drivers)
+
+
 def rendering():
     return bpy.app.is_job_running("RENDER")
 

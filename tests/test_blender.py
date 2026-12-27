@@ -565,11 +565,12 @@ def pictures(b, phone):
     b.run(AUTO_KEY % False)
     b.run(VIEWS + """import builtins
 builtins.drawn, builtins.old_render = drawn, old = [], V.render
-builtins.lenses = lenses = []
+builtins.lenses, builtins.eyes = lenses, eyes = [], []
 def render(self, scene, *a):
     got = old(self, scene, *a)
     now = bpy.context.window_manager.windows[0].view_layer.depsgraph  # as it was drawn, this does not bring it up to date
     drawn.append([scene.frame_current, {o.name: list(o.evaluated_get(now).matrix_world.translation) for o in scene.objects}])
+    eyes.append(list(a[0].matrix_world.translation))
     lenses.append([scene.frame_current, a[0].data.lens])
     return got
 V.render = render
@@ -971,6 +972,35 @@ bpy.data.objects['Parked'].location.x = car.location.z = 77""")
     phone.request("take.drop", {"take": take})
     b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Car', 'Rider', 'Parked')]")
     phone.request("rig.grab", {"subject": sid(b)})
+
+
+def test_pictures_show_what_a_constraint_makes_of_a_move(b, phone, pictures):
+    """A camera that stays on its rail, or that a driver lifts, while a device moves it to where it may not be."""
+    cam = sid(b)
+    b.run("""o = bpy.data.objects['Camera']
+rail = o.constraints.new('LIMIT_LOCATION')
+rail.name, rail.use_max_x, rail.max_x = 'Rail', True, 0.2
+v = o.driver_add('location', 2)
+v.driver.expression = '7'""")
+    phone.request("rig.grab", {"subject": cam})
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    t0 = time.monotonic()
+    b.run("eyes.clear()")
+
+    def walk():
+        t = time.monotonic() - t0
+        phone.pose((2 + 3 * t, 1.5 + math.sin(9 * t), 0))
+        time.sleep(1 / 90)
+
+    b.wait(lambda: time.monotonic() - t0 > 1.5, every=walk)
+    eyes = b.run("""result = list(eyes)
+o = bpy.data.objects['Camera']
+o.constraints.remove(o.constraints['Rail'])
+o.driver_remove('location', 2)""")
+    phone.request("rig.release")
+    wrong = [e for e in eyes if e[0] > 0.2 + 1e-4 or abs(e[2] - 7) > 1e-4]
+    assert len(eyes) > 15 and not wrong, "%d of %d pictures" % (len(wrong), len(eyes))
 
 
 def test_a_review_shows_the_take_frame_by_frame(b, phone, pictures):
