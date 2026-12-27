@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Andrew Paxson
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reading, moving and keying Blender objects. Knows nothing about networking."""
+import contextlib
+import itertools
 import math
 import re
+import time
 import uuid
 
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 from .motionstage import space
 from .motionstage.host import camera as camera_subject
@@ -232,7 +235,10 @@ def get_pose(o, scene):
 
 def matrix_for(o, scene, position, rotation):
     (x, y, z), (qx, qy, qz, qw) = space.to_z_up(position, rotation, unit(scene))
-    return Matrix.LocRotScale(Vector((x, y, z)), Quaternion((qw, qx, qy, qz)), o.matrix_world.to_scale())
+    size = o.matrix_world.to_scale()
+    if not all(size):
+        size = Vector(s or 1.0 for s in size)  # a parent is scaled to nothing now, but may not stay that way
+    return Matrix.LocRotScale(Vector((x, y, z)), Quaternion((qw, qx, qy, qz)), size)
 
 
 def set_pose(o, scene, position, rotation):
@@ -376,34 +382,214 @@ def animated(o):
     return any(b is not None and b.animation_data and b.animation_data.action for b in (o, o.data))
 
 
-def bake(o, scene, take, track):
-    """One key per frame. Parented objects get keys in their parent's space, as it is now."""
+class Rendering(Exception):
+    """Blender renders, and these keys have to wait until it is done."""
+
+
+def rendering():
+    return bpy.app.is_job_running("RENDER")
+
+
+def bake(scene, take, found):
+    """One key per frame for each (object, track) of a take. Returns the objects that got any.
+
+    A take says where things are in the world. Keys are in the space of the parent, wherever that is in each frame. So the
+    timeline shows an object where the take has it, also if its parent has another way to go since then. Constraints and
+    drivers of the object itself act on top of its keys, as they do while the take plays.
+    """
+    in_take = {o for o, _ in found}
+    ride = {o: track for o, track in found if track["pose"] and _may_move(o.parent, o.parent_type, in_take)}
+    if ride and rendering():
+        raise Rendering  # to add and remove objects while a render goes on can crash Blender
+    keys = {o: _key_values(o, scene, take, track) for o, track in found}  # first, because a lens or a wheel can drive the parent
+    for o, track in found:
+        if track["pose"] and o not in ride:
+            _key_poses(o, scene, take, track, *keys[o])
+    # The take can move the parent too, or something that the parent follows. That is keyed before what it carries.
+    needs = {o: _above(scene, o) for o in ride}
+    while ride:
+        ready = [o for o in ride if not any(x in needs[o] for x in ride if x != o)] or list(ride)  # Blender cannot solve a ring either
+        spaces = _follow(scene, ready, _frames(take), set().union(*(needs[o] for o in ready)))
+        for o in ready:
+            _key_poses(o, scene, take, ride.pop(o), *keys[o], spaces[o])
+    return [o for o, _ in found if keys[o][0]]
+
+
+def _frames(take):
+    return [take["start"] + i for i in range(take["frames"])]
+
+
+def _may_move(parent, how, in_take):
+    """Whether a parent may move by itself. When in doubt it does, which only costs a moment."""
+    if parent is None:
+        return False
+    data = parent.animation_data
+    if data and (data.action or data.nla_tracks or data.drivers) or parent.constraints or parent.rigid_body:
+        return True
+    if parent in in_take or how != "OBJECT" or parent.type == "CURVE" or _scripts():
+        return True
+    return _may_move(parent.parent, parent.parent_type, in_take)
+
+
+def _scripts():
+    """What others run in every new frame. It can move anything."""
+    return [f for f in (*bpy.app.handlers.frame_change_pre, *bpy.app.handlers.frame_change_post)
+            if not str(getattr(f, "__module__", "")).startswith(__package__)]
+
+
+@contextlib.contextmanager
+def _stand_ins(scene, objects, there=False):
+    """An empty under the same parent for each object, in a scene of our own. Yields (scene, layer, empties).
+
+    There Blender works out only what these hang on, whatever that is. It takes microseconds where a frame of the user's
+    scene can take a tenth of a second. And the user's scene keeps its frame, and what somebody moved but did not key.
+    That is only so without `layer.update()`: it makes Blender write what it works out here into the objects themselves.
+    With `there` the empties go into the user's scene after all.
+    """
+    stage, layer, empties = scene, bpy.context.view_layer, []
+    if not there:
+        stage = bpy.data.scenes.new("MotionStage")
+        layer = stage.view_layers[0]
+    handlers = () if there else (bpy.app.handlers.frame_change_pre, bpy.app.handlers.frame_change_post)
+    scripts = [list(h) for h in handlers]
+    try:
+        for h in handlers:
+            h.clear()  # scripts look for their objects in the scene that they get, and find nothing in ours
+        if not there:
+            stage.frame_current, stage.active_clip = scene.frame_current, scene.active_clip
+            for name in ("fps", "fps_base", "frame_map_old", "frame_map_new", "use_simplify", "simplify_subdivision",
+                         "resolution_x", "resolution_y", "pixel_aspect_x", "pixel_aspect_y"):
+                setattr(stage.render, name, getattr(scene.render, name))
+            for theirs, ours in ((scene, stage), (bpy.context.view_layer, layer)):
+                for name, value in theirs.items():  # drivers can ask for a number of the active scene
+                    if isinstance(value, (int, float)):
+                        ours[name] = value
+        for o in objects:
+            e = bpy.data.objects.new("MotionStage", None)
+            empties.append(e)
+            for name in o.bl_rna.properties.keys():
+                if "parent" in name.split("_"):  # its type, bone, vertices and inverse too
+                    setattr(e, name, getattr(o, name))
+            stage.collection.objects.link(e)
+        if not there:
+            stage.frame_set(stage.frame_current)
+        yield stage, layer, empties
+    finally:
+        for h, was in zip(handlers, scripts):
+            h[:] = was
+        for e in empties:
+            bpy.data.objects.remove(e)
+        if not there:
+            bpy.data.scenes.remove(stage)
+
+
+def _above(scene, o):
+    """The objects that have a say in where the parent of an object is, and the scene if one of them reads something from it."""
+    with _stand_ins(scene, [o]) as (_, layer, empties):
+        # `depsgraph.ids` leaves out the targets of constraints and drivers.
+        return {x for x in (*bpy.data.objects, scene) if x not in empties and x.evaluated_get(layer.depsgraph).is_evaluated}
+
+
+def _simulated_from(scene, things, first):
+    """The first frame of the simulations that move some of these, or None. They run only in the user's scene, from frame to frame."""
+    caches = []
+    for x in things - {scene}:
+        if x.rigid_body and scene.rigidbody_world:
+            caches.append(scene.rigidbody_world.point_cache)
+        for m in x.modifiers:
+            if m.type in {"CLOTH", "SOFT_BODY"}:
+                caches.append(m.point_cache)
+            elif m.type == "DYNAMIC_PAINT" and m.canvas_settings:
+                caches += [s.point_cache for s in m.canvas_settings.canvas_surfaces]
+            elif m.type == "PARTICLE_INSTANCE" and m.object:
+                caches += [p.point_cache for p in m.object.particle_systems]
+            elif m.type == "NODES" and getattr(m, "bakes", None):
+                caches.append(None)
+    return min((first if c and c.is_baked else min(first, c.frame_start if c else scene.frame_start) for c in caches), default=None)
+
+
+def _in_doubt(scene, things):
+    """Whether some of these may ask for something that only the user's scene has, such as its camera."""
+    if _scripts() or scene in things and scene.animation_data:
+        return True
+    for x in things - {scene}:
+        nodes = [m.node_group for m in x.modifiers if m.type == "NODES" and m.node_group]
+        for i in (x, x.data, getattr(x.data, "shape_keys", None), *nodes):
+            for d in i.animation_data.drivers if i and i.animation_data else ():
+                if any(v.type == "CONTEXT_PROP" for v in d.driver.variables) or d.driver.type == "SCRIPTED" and not d.driver.is_simple_expression:
+                    return True  # any Python can be in there
+        if any(c.type in {"FOLLOW_TRACK", "CAMERA_SOLVER", "OBJECT_SOLVER"} for c in x.constraints):
+            return True
+        if nodes and any(n.bl_idname == "GeometryNodeInputActiveCamera" for t in bpy.data.node_groups for n in t.nodes):
+            return True
+    return False
+
+
+def _follow(scene, objects, frames, needs):
+    """{object: [the space it is in, for each frame]}. `needs` is what has a say in that."""
+    first = math.floor(frames[0])
+    start = _simulated_from(scene, needs, first)
+    if start is None:
+        spaces = _walk(scene, objects, frames, needs)
+        if not _in_doubt(scene, needs):
+            return spaces
+        # A few frames of the user's scene show whether ours is right. Not at even distances, because things go round.
+        # This is for the few cases that need it: a new frame there takes back what somebody moved but did not key.
+        some = sorted({round(k * (len(frames) - 1)) for k in (0, 0.17, 0.45, 0.71, 1)})
+        if _walk(scene, objects, [frames[i] for i in some]) == {o: [s[i] for i in some] for o, s in spaces.items()}:
+            return spaces
+        start = first
+    lead = range(start, first)
+    return {o: s[len(lead):] for o, s in _walk(scene, objects, [*lead, *frames]).items()}
+
+
+def _walk(scene, objects, frames, needs=None):
+    """{object: [the space it is in, for each of these frames]}, in a scene of our own if we know what they need."""
+    was, part = scene.frame_current, scene.frame_subframe
+    there = needs is None
+    spaces = {o: [] for o in objects}
+    with _stand_ins(scene, objects, there) as (stage, layer, empties):
+        try:
+            for f in _count(frames):
+                if not there and scene in needs:
+                    scene.evaluated_get(layer.depsgraph).frame_current = math.floor(f)  # drivers read the frame from this copy
+                stage.frame_set(math.floor(f), subframe=f % 1)
+                for o, e in zip(objects, empties):
+                    spaces[o].append(e.evaluated_get(layer.depsgraph).matrix_world.copy())
+        finally:
+            if there:
+                scene.frame_set(was, subframe=part)
+    return spaces
+
+
+def _count(frames):
+    """Goes through the frames. If that takes a while, the mouse pointer counts to 100."""
+    wm, due, shown = bpy.context.window_manager, time.perf_counter() + 0.5, False
+    try:
+        for i, f in enumerate(frames):
+            yield f
+            if time.perf_counter() > due:
+                if not shown:
+                    wm.progress_begin(0, 100)
+                shown, due = True, time.perf_counter() + 0.1
+                wm.progress_update(100 * i // len(frames))
+    finally:
+        if shown:
+            wm.progress_end()
+
+
+def _stretched(scene, take):
+    """Where the keys go. With Time Stretching, Blender looks for those of a frame somewhere else."""
+    k = scene.render.frame_map_old / scene.render.frame_map_new
+    return [f * k for f in _frames(take)]
+
+
+def _key_values(o, scene, take, track):
+    """Keys everything but the places of one object. Returns what fills its curves, None if the take has nothing for it, and the curves it has now."""
     label = "%s %s" % (take["name"], o.name)
     posed = bool(track["pose"])
-    frames = [take["start"] + i for i in range(take["frames"])]
+    frames = _stretched(scene, take)
     mine, data = [], []  # curves for the object, and for its camera or light
-    if posed:
-        to_local = (o.parent.matrix_world @ o.matrix_parent_inverse).inverted() if o.parent else Matrix()
-        loc, rot = [], []
-        mode = o.rotation_mode
-        last = None
-        for p in track["pose"]:
-            m = to_local @ matrix_for(o, scene, p[:3], p[3:])
-            loc.append(m.to_translation())
-            q = m.to_quaternion()
-            if mode == "QUATERNION":
-                if last and last.dot(q) < 0:
-                    q.negate()
-                last = q
-            elif mode == "AXIS_ANGLE":
-                axis, angle = q.to_axis_angle()
-                q = (angle, *axis)
-            else:
-                last = q = q.to_euler(mode, last) if last else q.to_euler(mode)
-            rot.append(tuple(q))
-        mine += [("location", i, [v[i] for v in loc]) for i in range(3)]
-        path = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(mode, "rotation_euler")
-        mine += [(path, i, [v[i] for v in rot]) for i in range(len(rot[0]))]
     for name, values in track.get("channels", {}).items():
         if posed and name.startswith(("path:location[", "path:rotation_")):
             continue  # the poses have it
@@ -413,12 +599,47 @@ def bake(o, scene, take, track):
             (data if on_data else mine).append((path, index, [v * k for v in values]))
     if o.type == "CAMERA" and "focus" in track.get("channels", {}):
         o.data.dof.focus_object = None
-    for block, name, curves in ((o, label, mine), (o.data, label + (" lens" if o.type == "CAMERA" else " data"), data)):
-        if curves:
+    fill = None
+    for block, name, curves in ((o.data, label + (" lens" if o.type == "CAMERA" else " data"), data), (o, label, mine)):
+        if curves or posed and block == o:
             fill = _curves(block, name, keep=not posed)
             for path, index, values in curves:
                 fill(path, index, frames[:len(values)], values)
-    return len(mine) + len(data)
+    return fill, mine
+
+
+def _key_poses(o, scene, take, track, fill, mine, spaces=None):
+    """Keys the places of one object. `spaces` is what it is in, frame by frame. Without them its parent stands still."""
+    still = (o.parent.matrix_world @ o.matrix_parent_inverse).inverted_safe() if o.parent else Matrix()
+    to_local = (m.inverted_safe() for m in spaces) if spaces else itertools.repeat(still)
+    mode = o.rotation_mode
+    shift, turn = o.delta_location.copy(), Quaternion()  # Blender adds the deltas to the keys
+    if mode == "QUATERNION":
+        turn = o.delta_rotation_quaternion.inverted()
+    elif mode != "AXIS_ANGLE":
+        turn = Euler(o.delta_rotation_euler, mode).to_quaternion().inverted()
+    by_quaternion = mode in {"QUATERNION", "AXIS_ANGLE"}
+    loc, rot = [], []
+    last = None
+    for p, to in zip(track["pose"], to_local):
+        m = to @ matrix_for(o, scene, p[:3], p[3:])
+        loc.append(m.to_translation() - shift)
+        q = turn @ m.to_quaternion()
+        if by_quaternion:
+            if last and last.dot(q) < 0:
+                q.negate()
+            last = q
+            if mode == "AXIS_ANGLE":
+                axis, angle = q.to_axis_angle()
+                q = (angle, *axis)
+        else:
+            last = q = q.to_euler(mode, last) if last else q.to_euler(mode)
+        rot.append(tuple(q))
+    frames = _stretched(scene, take)
+    path = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(mode, "rotation_euler")
+    places = [(path, i, [v[i] for v in values]) for path, values in (("location", loc), (path, rot)) for i in range(len(values[0]))]
+    for path, index, values in places + mine:  # the others once more, so the places come first in the editors
+        fill(path, index, frames[:len(values)], values)
 
 
 def add_camera(scene, like=None):

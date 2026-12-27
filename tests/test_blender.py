@@ -10,7 +10,7 @@ import time
 import pytest
 
 from desk import Desk
-from motionstage import Device
+from motionstage import CallFailed, Device
 from motionstage.check import FIX, check
 
 CAM = "bpy.data.objects['Camera']"
@@ -876,6 +876,258 @@ rig['operator'] = who""" % called(phone, name)) == [True, True], "a device that 
     assert len(seen) > 8 and all(at["Untouched"][0] == pytest.approx(f / 10, abs=1e-3) for f, at in seen)
     b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Rider', 'Bus', 'Last take', 'Untouched')]")
     phone.request("rig.grab", {"subject": sid(b)})
+
+
+WORST = """import math
+from mathutils import Matrix, Quaternion, Vector
+def worst(o, take, track):
+    # How far the timeline has an object from where the take has it, in millimetres and degrees.
+    s, was, first, far, turned = bpy.context.scene, bpy.context.scene.frame_current, int(take['start']), 0.0, 0.0
+    for f in range(1, first + take['frames']):  # a simulation needs all of them
+        s.frame_set(f)
+        if f >= first:
+            x, y, z, *q = track['pose'][f - first]
+            at, facing, _ = o.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.decompose()
+            off = (Quaternion((1, 0, 0), math.pi / 2) @ Quaternion((q[3], *q[:3]))).inverted() @ facing
+            far = max(far, 1000 * (at - Vector((x, -z, y))).length)
+            turned = max(turned, math.degrees(2 * math.asin(min(1.0, Vector(off[1:]).length))))
+    s.frame_set(was)
+    return [far, turned]
+"""
+
+
+def test_keys_match_the_take_in_a_moving_car(b, phone, pictures):
+    """In hand for the whole take. The take, its review and the timeline have to show the same shot, and one undo step takes the keys back."""
+    b.run(AUTO_KEY % True)
+    b.run("""car = prop('Car', 1)
+for f in range(1, 200):
+    car.rotation_euler = (f / 300, 0, f / 60)
+    car.keyframe_insert('rotation_euler', frame=f)
+o = bpy.data.objects.new('Rider', bpy.data.cameras.new('Rider'))
+bpy.context.scene.collection.objects.link(o)
+o.parent, o.location = car, (0, 1, 1)
+o.matrix_parent_inverse = car.matrix_world.inverted()""")
+    rider = b.wait(lambda: called(phone, "Rider"))
+    phone.request("rig.grab", {"subject": rider})
+    phone.request("timeline.seek", {"frame": 5})
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    b.wait(lambda: b.run("result = bpy.context.scene.frame_current") == 5)
+    keys = "a = bpy.data.objects['Rider'].animation_data\nresult = [a and a.action and a.action.name, bpy.context.scene.frame_end, len(bpy.data.actions), len(bpy.data.scenes)]"
+    b.run(PUSH)
+    before = b.run(keys)
+    phone.request("take.record")
+    t0 = time.monotonic()
+
+    def walk():
+        t = time.monotonic() - t0
+        phone.pose((math.sin(3 * t), 1.5, t), (0, math.sin(t / 2), 0, math.cos(t / 2)))
+        time.sleep(1 / 90)
+
+    b.wait(lambda: time.monotonic() - t0 > 1.5, every=walk)
+    take = phone.request("take.cut")["id"]
+    phone.request("rig.release")
+    b.wait(lambda: phone.stage["takes"][take]["sent"])
+    data = phone.request("take.get", {"take": take})
+    worst = WORST + "take = %r\nresult = worst(bpy.data.objects['Rider'], take, take['subjects'][%r])" % (data, rider)
+    far, turned = b.run(worst)
+    print("%d frames in the car, the keys are off by %.3f mm and %.4f degrees" % (data["frames"], far, turned))
+    assert far < 1 and turned < 0.01
+
+    way = {5 + i: (x, -z, y) for i, (x, y, z, *_) in enumerate(data["subjects"][rider]["pose"])}
+    # In a review the hub sends the next place now and then a moment before Blender shows the next frame.
+    for start, stop, early in (("take.play", "take.close", 1), ("timeline.play", "timeline.pause", 0)):
+        phone.request("timeline.seek", {"frame": 5})
+        time.sleep(0.3)
+        pictures()
+        phone.request(start, {"take": take} if start == "take.play" else {})
+        time.sleep(1.0)
+        phone.request("timeline.pause")
+        seen = [(f, at["Rider"]) for f, at in pictures() if f in way]
+        phone.request(stop)
+        away = [f for f, at in seen if min(math.dist(at, way.get(f + i, way[f])) for i in range(early + 1)) > 1e-3]
+        assert len(seen) > 8 and not away, (start, away)
+
+    b.run(UNDO)
+    assert b.run(keys) == before
+
+    # An older take, after the car got another way to go. What somebody moved and did not key yet has to stay.
+    b.run("""car = bpy.data.objects['Car']
+car.animation_data_clear()
+for f in range(1, 200):
+    car.location, car.scale = (-f / 7, f / 20, 0), (2, 2, 2)
+    car.keyframe_insert('location', frame=f)
+prop('Parked', 9)
+bpy.context.scene.frame_set(20)
+bpy.data.objects['Parked'].location.x = car.location.z = 77""")
+    b.wait(lambda: phone.stage["timeline"]["frame"] == 20)
+    now = "result = [bpy.context.scene.frame_current, bpy.data.objects['Parked'].location.x, bpy.data.objects['Car'].location.z, [o.name for o in bpy.context.selected_objects], len(bpy.data.scenes), len(bpy.data.objects)]"
+    before = b.run(now)
+    phone.request("host.bake", {"take": take})
+    assert b.run(now) == before and before[1:3] == [77, 77]
+    far, turned = b.run(worst)
+    assert far < 1 and turned < 0.01
+    phone.request("take.drop", {"take": take})
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Car', 'Rider', 'Parked')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+
+
+def test_keys_wait_while_blender_renders(b, phone, pictures):
+    """To look where a parent goes, the add-on makes and removes a scene, and in the middle of a render that can crash Blender."""
+    b.run(AUTO_KEY % True)
+    b.run("o = bpy.data.objects.new('Pilot', bpy.data.cameras.new('Pilot'))\nbpy.context.scene.collection.objects.link(o)\no.parent = prop('Plane', 1)")
+    b.run("import builtins\nbuiltins.rendering, sc.rendering = sc.rendering, lambda: True")
+    pilot = b.wait(lambda: called(phone, "Pilot"))
+    takes = []
+    for x in (1, 2):
+        phone.request("rig.grab", {"subject": pilot})
+        phone.pose((x, 1.5, 0))
+        phone.request("rig.engage", {"on": True})
+        phone.request("take.record")
+        t0 = time.monotonic()
+        b.wait(lambda: time.monotonic() - t0 > 0.3, every=lambda: phone.pose((x, 1.5, 0)))
+        takes.append(phone.request("take.cut")["id"])
+        phone.request("rig.release")
+        b.wait(lambda: takes[-1] in phone.stage["takes"])
+    with pytest.raises(CallFailed, match="rendering"):
+        phone.request("host.bake", {"take": takes[0]})
+    keyed = "a = bpy.data.objects['Pilot'].animation_data\nresult = [a and a.action and a.action.name, len(bpy.data.scenes)]"
+    assert b.run(keyed)[0] is None
+    b.run("sc.rendering = rendering")
+    b.wait(lambda: all(phone.stage["takes"][t]["sent"] for t in takes))
+    assert b.run(keyed) == [phone.stage["takes"][takes[1]]["name"] + " Pilot", 1], "the last take is on the timeline"
+    for take in takes:
+        phone.request("take.drop", {"take": take})
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Plane', 'Pilot')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+
+
+def test_keys_match_the_take_however_the_parent_moves(b, phone, pictures):
+    ways = {
+        "a constraint": "c.parent = new('Trailer')\nc.parent.constraints.new('CHILD_OF').target = car",
+        "a driver": "c.parent = new('Crane')\ndrive(c.parent, 'sin(frame / 9) * 3')",
+        "a driver that asks the scene": "c.parent = new('Crane')\ndrive(c.parent, 'x / 9', bpy.context.scene, 'frame_current')",
+        "a scene with keys": """s['way'] = 0.0
+s.keyframe_insert('["way"]', frame=1)
+s['way'] = 9.0
+s.keyframe_insert('["way"]', frame=60)
+c.parent = new('Crane')
+drive(c.parent, 'x', s, '["way"]')""",
+        "an NLA strip": """a = car.animation_data
+a.nla_tracks.new().strips.new('Drive', 4, a.action).scale = 1.5
+a.action = None
+c.parent = car""",
+        "a bone": """arm = new('Boat', bpy.data.armatures.new('Boat'))
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode='EDIT')
+arm.data.edit_bones.new('Mast').tail = (0, 1, 2)
+bpy.ops.object.mode_set(mode='OBJECT')
+arm.pose.bones['Mast'].constraints.new('COPY_TRANSFORMS').target = car
+c.parent, c.parent_type, c.parent_bone = arm, 'BONE', 'Mast'""",
+        "a vertex": """sea = new('Sea', bpy.data.objects['Cube'].data.copy())
+sea.modifiers.new('Waves', 'WAVE').height = 2
+c.parent, c.parent_type, c.parent_vertices = sea, 'VERTEX_3', (0, 3, 5)""",
+        "physics": """ball = new('Ball', bpy.data.objects['Cube'].data.copy())
+with bpy.context.temp_override(window=bpy.context.window_manager.windows[0], object=ball, active_object=ball, selected_objects=[ball]):
+    bpy.ops.rigidbody.world_add()
+    bpy.ops.rigidbody.object_add()
+c.parent = ball""",
+        "a script": """def script(scene, *_):
+    scene.objects['Crane'].location.x = scene.frame_current * scene['speed'] + bpy.context.scene.frame_current / 7
+c.parent, s['speed'] = new('Crane'), 0.2
+bpy.app.handlers.frame_change_pre.append(script)""",
+        "a number of the active scene": """c.parent, s['height'] = new('Crane'), 3.0  # it never moves
+drive(c.parent, 'x', 'ACTIVE_SCENE', '["height"]')""",
+        "the camera of the active scene": """c.parent, s.camera = new('Crane'), new('Main', bpy.data.cameras.new('Main'))
+for f in (1, 60):
+    s.camera.location.x = f / 5
+    s.camera.keyframe_insert('location', index=0, frame=f)
+drive(c.parent, 'x', 'ACTIVE_SCENE', 'camera.location[0]')""",
+        "the active clip": """c.parent, plate = new('Marker'), bpy.data.images.new('Plate', 64, 36)
+plate.filepath_raw, plate.file_format = bpy.app.tempdir + 'plate.png', 'PNG'
+plate.save()
+s.active_clip = bpy.data.movieclips.load(plate.filepath_raw)
+spot = s.active_clip.tracking.tracks.new(name='Spot', frame=1)
+for f in range(1, 60):
+    spot.markers.insert_frame(f, co=(0.3 + f / 150, 0.4))
+tie = c.parent.constraints.new('FOLLOW_TRACK')
+tie.track, tie.camera = 'Spot', s.camera""",
+        "a wheel on the camera": """c.parent, c['crane'] = new('Crane'), 0.0
+drive(c.parent, 'x', c, '["crane"]')
+found[0][1]['channels']['prop:crane'] = [i / 9 for i in range(40)]""",
+        "the same take": "c.parent = car\nfound.append((car, walk(2)))",
+        "a constraint to something in the same take": """x, c.parent = new('Hook'), new('Trailer')
+x.parent = car
+c.parent.constraints.new('COPY_TRANSFORMS').target = x
+found.append((x, walk(3)))""",
+        "a scaled and mirrored parent": "car.scale, c.parent = (-3, 3, 3), car",
+        "a camera with an offset": """c.parent, c.rotation_mode = car, 'QUATERNION'
+c.delta_location, c.delta_rotation_quaternion = (1, 2, 3), Quaternion((0.8, 0.6, 0, 0))""",
+        "keys with an axis and an angle": "c.parent, c.rotation_mode = car, 'AXIS_ANGLE'",
+        "a stretched timeline": "s.render.frame_map_new, c.parent = 200, car",
+        "nothing": "c.parent = new('House')\nc.parent.rotation_euler = (0.3, 0.2, 1)\nsc._follow = None  # a parent that stands still must not cost anything",
+    }
+    b.run("""from mathutils import Quaternion
+import builtins, math
+def new(name, data=None):
+    o = bpy.data.objects.new(name, data)
+    bpy.context.scene.collection.objects.link(o)
+    return o
+def drive(o, expression, whose=None, path=None):
+    d = o.driver_add('location', 0).driver
+    if path:
+        v = d.variables.new()
+        v.name = 'x'
+        if whose == 'ACTIVE_SCENE':
+            v.type, v.targets[0].context_property = 'CONTEXT_PROP', whose
+        else:
+            v.targets[0].id_type, v.targets[0].id = whose.id_type, whose
+        v.targets[0].data_path = path
+    d.expression = expression
+def walk(seed):
+    q = [Quaternion((0, 1, 0), i / 9 + seed) @ Quaternion((1, 0, 0), math.sin(i / 7)) for i in range(40)]
+    return {'name': 'Way', 'kind': 'object', 'channels': {}, 'pose': [[math.sin(i / 8 + seed), 1.5, i / 20, *r[1:], r[0]] for i, r in enumerate(q)]}
+builtins.new, builtins.drive, builtins.walk, builtins.follow = new, drive, walk, sc._follow""")
+    off = {}
+    for way, code in ways.items():
+        got = b.run(WORST + """s, there = bpy.context.scene, set(bpy.data.objects)
+main = s.camera
+car, c = prop('Car', 1), new('Rider', bpy.data.cameras.new('Rider'))
+for f in range(1, 200, 9):
+    car.rotation_euler = (f / 200, 0, f / 50)
+    car.keyframe_insert('rotation_euler', frame=f)
+found = [(c, walk(1))]
+def script(): pass
+try:
+    s.frame_set(20)
+    c.matrix_parent_inverse = Matrix.Translation((1, 2, 3)) @ Matrix.Rotation(1, 4, 'Y')
+    %s
+    bpy.context.view_layer.update()
+    s.frame_set(20)
+    take = {'name': 'Way', 'start': 12.0, 'frames': 40, 'subjects': {}}
+    sc.bake(s, take, found)
+    a = c.animation_data
+    turns = [k.co.y for curve in a.action.layers[0].strips[0].channelbag(a.action_slot).fcurves if curve.data_path.startswith('rotation') for k in curve.keyframe_points]
+    spin = max(abs(p - q) for i, (p, q) in enumerate(zip(turns, turns[1:])) if (i + 1) %% 40)
+    result = [s.frame_current, spin, *(n for o, track in found for n in worst(o, take, track))]
+finally:
+    sc._follow = follow
+    if script in bpy.app.handlers.frame_change_pre:
+        bpy.app.handlers.frame_change_pre.remove(script)
+    if s.rigidbody_world:
+        with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+            bpy.ops.rigidbody.world_remove()
+    s.animation_data_clear()
+    s.render.frame_map_new, s.active_clip, s.camera = 100, None, main
+    [s.pop(k, None) for k in ('way', 'speed', 'height')]
+    for o in set(bpy.data.objects) - there:
+        bpy.data.objects.remove(o)""" % code.replace("\n", "\n    "))
+        frame, spin, *worst = got
+        print("%-45s %s" % (way, "  ".join("%.4f" % n for n in worst)))
+        # With a jump from one key to the next, motion blur shows a spin.
+        if frame != 20 or spin > 1 or max(worst[0::2]) > 1 or max(worst[1::2]) > 0.01:
+            off[way] = got
+    assert not off
 
 
 def test_exports_and_scripts_see_the_animation(b, phone, pictures):

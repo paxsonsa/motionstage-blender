@@ -75,6 +75,8 @@ class Session:
         self.seq = 0
         self.no_viewport = False
         self.applying = False
+        self.keying = False  # we may go through the frames of the scene ourselves
+        self.to_key = []  # takes that get their keys by themselves
         self.again = False  # the hub page asked for a fresh hub
 
     @property
@@ -272,10 +274,20 @@ class Session:
         p = prefs()
         self.notice = "%s: %d frames" % (take["name"], take["frames"])
         if p is None or p.auto_key:
+            self.to_key.append(take_id)
+            self.key_new_takes()
+
+    def key_new_takes(self):
+        while self.to_key:
+            take_id = self.to_key.pop(0)
             try:
                 self.bake(take_id)
             except CallFailed as e:
                 self.notice = str(e)
+                if e.code == "busy":
+                    self.to_key.insert(0, take_id)  # and later takes wait too, or this one would replace them on the timeline
+                    self.notice = "The keys come when Blender is done rendering"
+                    return
 
     # -- calls from devices --------------------------------------------------
 
@@ -311,13 +323,15 @@ class Session:
         """Turn a take into actions. Returns the names of the keyed objects."""
         scene = bpy.context.scene
         take = self.host.request("take.get", {"take": take_id})
-        done = []
-        for sid, track in take["subjects"].items():
-            o = self.objects.get(sid) or bpy.data.objects.get(track["name"])
-            if o is None:
-                continue
-            if sc.bake(o, scene, take, track):
-                done.append(o.name)
+        found = [(o, track) for sid, track in take["subjects"].items()
+                 if (o := self.objects.get(sid) or bpy.data.objects.get(track["name"])) is not None]
+        self.keying = True
+        try:
+            done = [o.name for o in sc.bake(scene, take, found)]
+        except sc.Rendering:
+            raise CallFailed("busy", "Blender is rendering. Try again when it is done") from None
+        finally:
+            self.keying = False
         if not done:
             raise CallFailed("not_found", "Nothing in this scene matches %s" % take["name"])
         end = int(take["start"] + take["frames"] - 1)
@@ -372,6 +386,8 @@ class Session:
         self.recording = host.stage["timeline"]["state"] == "recording"
         if not self.recording:
             self.touched.clear()
+            if self.to_key and not sc.rendering():
+                self.key_new_takes()
         busy = host.stage["views"] or followed or self.recording or any(self.focus_mode(k) in ("auto", "track") for k in self.known) or any(r["engaged"] for r in host.stage["rigs"].values())
         return 0.003 if busy else 0.05
 
@@ -674,7 +690,7 @@ def _on_frame(scene, depsgraph):
         STAGE.next_pose = 0.0  # the take wants every frame of what moves by itself or with its parent
     if STAGE.applying:
         STAGE.after_frame(scene)
-    elif by_hand():
+    elif by_hand() and not STAGE.keying:
         STAGE.after_frame(scene)
         if STAGE.views:
             # The pictures come before the viewport. They hide its overlays for a moment, and Blender would draw it a second time.
