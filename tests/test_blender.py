@@ -892,6 +892,66 @@ bpy.data.scenes.remove(bpy.data.scenes['Other'])""")
     phone.request("view.close", {"subject": cam})
 
 
+SECOND_WINDOW = "with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):\n    bpy.ops.wm.window_new_main()"
+CLOSE_IT = "with bpy.context.temp_override(window=bpy.context.window_manager.windows[1]):\n    bpy.ops.wm.window_close()"
+
+
+def test_closing_a_window_does_not_crash_blender(b, phone):
+    """No window is active then until Blender draws again, and the timer runs before that. With a picture due it has to wait."""
+    cam, seen = sid(b), []
+    phone.on_video = seen.append
+    move = lambda: b.run("%s.location.x += 0.01; S.dirty()" % CAM)
+    b.run(SECOND_WINDOW)
+    phone.request("view.open", {"subject": cam, "height": 240, "fps": 30})
+    b.wait(lambda: seen, every=move)
+    b.run("while not S.host.can_send_pixels:\n    time.sleep(0.001)\n" + CLOSE_IT + """
+S.dirty()
+for v in S.views.values():
+    v.due = 0
+S.tick()""")
+    seen.clear()
+    b.wait(lambda: seen, every=move)
+    phone.request("view.close", {"subject": cam})
+
+
+def test_pictures_are_whole_whichever_window_is_active(b, phone):
+    """What was made while one window was active stays empty while another one is, or when the first is gone."""
+    cam = sid(b)
+    b.run(SECOND_WINDOW)
+    b.run(VIEWS + """import builtins, gpu
+builtins.drawn, builtins.old_render, builtins.painted = drawn, old, painted = [], V.render, [0]
+active = []
+def render(self, *a):
+    got, window = old(self, *a), gpu.state.active_framebuffer_get()
+    if window not in active:
+        active.append(window)
+    drawn.append([active.index(window), max(bytes(got[2])[::4])])  # nothing but 0 when it is empty
+    return got
+V.render = render
+def paint():  # the window that Blender drew last is the active one
+    if not painted:
+        return None
+    for a in bpy.context.window_manager.windows[painted[0]].screen.areas:
+        a.tag_redraw()
+    return 0.0
+bpy.app.timers.register(paint)""")
+
+    def pictures(window):
+        b.run("painted[0] = %d; drawn.clear()" % window)
+        b.wait(lambda: b.run("result = len(drawn) > 10"), every=lambda: b.run("S.dirty()"))
+        got = b.run("result = list(drawn)")
+        assert all(light for _, light in got), got
+        return {active for active, _ in got}
+
+    phone.request("view.open", {"subject": cam, "height": 240, "fps": 30})
+    assert len(pictures(1) | pictures(0) | pictures(1)) == 2
+    b.run("painted[0] = 0\n" + CLOSE_IT)
+    assert len(pictures(0)) == 1
+    assert b.run("result = [len(v.offscreens) for v in S.views.values()]") == [1], "what was made for the other window is freed"
+    phone.request("view.close", {"subject": cam})
+    b.run(VIEWS + "V.render = old_render\npainted.clear()")
+
+
 def test_the_hub_page_can_restart_the_hub(b, phone):
     old = b.run("result=S.hub.process.pid")
     page, takes = b.run("result=S.hub.info['page']"), set(phone.stage["takes"])

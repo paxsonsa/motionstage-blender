@@ -21,6 +21,27 @@ def find_view3d(scene):
     return best[1:] if best else None
 
 
+def active_window():
+    """The frame buffer of the window that Blender draws in now, or None right after a window closed.
+
+    Every window has its own graphics context, and this tells them apart. When any window closes, Blender has none
+    until it draws again. Timers run before that, and a picture drawn then crashes Blender.
+    """
+    try:
+        gpu.types.GPUFrameBuffer()  # this raises an error, what comes next would crash too
+    except RuntimeError:
+        return None
+    return gpu.state.active_framebuffer_get()
+
+
+def is_open(window):
+    try:
+        window.is_bound
+    except ReferenceError:  # the frame buffer goes with its window
+        return False
+    return True
+
+
 FEW = 4
 
 
@@ -51,7 +72,7 @@ class View:
     STEPS = (1.0, 0.75, 0.5, 0.35)
 
     def __init__(self):
-        self.offscreen = None
+        self.offscreens = {}  # one for each window, because what has drawn in one gives empty pictures in all others
         self.buffer = None
         self.size = (0, 0)
         self.last = 0.0
@@ -62,15 +83,18 @@ class View:
         self.dirty = True
         self.sent_t = 0
 
-    def resize(self, height, aspect):
+    def resize(self, height, aspect, window):
         k = self.STEPS[self.step]
         h = max(64, int(height * k) // 2 * 2)
         w = max(64, int(h * aspect) // 2 * 2)
         if (w, h) != self.size:
             self.free()
-            self.offscreen = gpu.types.GPUOffScreen(w, h)
             self.buffer = gpu.types.Buffer("UBYTE", w * h * 4)
             self.size = (w, h)
+        for gone in [k for k in self.offscreens if not is_open(k)]:
+            self.offscreens.pop(gone).free()
+        if window not in self.offscreens:
+            self.offscreens[window] = gpu.types.GPUOffScreen(w, h)
         return self.size
 
     def adapt(self, cost, budget, now):
@@ -92,14 +116,18 @@ class View:
             self.since = now
             self.cost = 0.5 * budget
 
-    def render(self, scene, camera, height, budget, aspect, clean=True):
-        """Returns (width, height, buffer), bottom row first, or None without a viewport. `budget` is seconds per picture."""
+    def render(self, scene, camera, active, height, budget, aspect, clean=True):
+        """Returns (width, height, buffer), bottom row first, or None without a viewport.
+
+        `active` is what active_window says, `budget` is seconds per picture.
+        """
         where = find_view3d(scene)
         if where is None:
             return None
         space, region, window = where
         t0 = time.perf_counter()
-        w, h = self.resize(height, aspect)
+        w, h = self.resize(height, aspect, active)
+        offscreen = self.offscreens[active]
         layer = window.view_layer
         depsgraph = layer.depsgraph
         lower_samples(depsgraph)
@@ -107,20 +135,21 @@ class View:
         if clean and overlays:
             space.overlay.show_overlays = False
         try:
-            self.offscreen.draw_view3d(scene, layer, space, region, camera.matrix_world.normalized().inverted(),
-                                       camera.calc_matrix_camera(depsgraph, x=w, y=h),
-                                       do_color_management=True, draw_background=True)
+            offscreen.draw_view3d(scene, layer, space, region, camera.matrix_world.normalized().inverted(),
+                                  camera.calc_matrix_camera(depsgraph, x=w, y=h),
+                                  do_color_management=True, draw_background=True)
         finally:
             if clean and overlays:
                 space.overlay.show_overlays = True
-        with self.offscreen.bind():
+        with offscreen.bind():
             gpu.state.active_framebuffer_get().read_color(0, 0, w, h, 4, 0, "UBYTE", data=self.buffer)
         now = time.perf_counter()
         self.adapt(now - t0, budget, now)
         return w, h, self.buffer
 
     def free(self):
-        if self.offscreen:
-            self.offscreen.free()
-        self.offscreen = self.buffer = None
+        for offscreen in self.offscreens.values():
+            offscreen.free()
+        self.offscreens = {}
+        self.buffer = None
         self.size = (0, 0)

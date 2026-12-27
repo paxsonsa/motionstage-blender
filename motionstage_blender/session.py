@@ -20,7 +20,7 @@ from bpy.app.handlers import persistent
 
 from . import scene as sc
 from .motionstage import CallFailed, Host, HubProcess, LinkClosed
-from .views import View, restore_samples
+from .views import View, active_window, restore_samples
 
 HERE = pathlib.Path(__file__).parent
 CAN = ["pick", "track", "bake", "camera", "focus", "restart"]
@@ -537,13 +537,16 @@ class Session:
                 continue
             if not v.dirty and now - v.last < 1.0:
                 continue
+            active = active_window()
+            if active is None:
+                return  # a window just closed. Everything stays due for the next run
             v.dirty = False
             v.last = now
             # Count from the due time, not from now, or timer jitter eats frames.
             v.due = max(v.due + 1.0 / w["fps"], now)
             others = sum(x.cost * wanted[k]["fps"] for k, x in self.views.items() if k != sid)
             budget = max(0.4, 1.0 - others) / w["fps"]
-            got = v.render(scene, o, min(w["height"], limit), budget, sc.aspect(scene), p is None or p.clean)
+            got = v.render(scene, o, active, min(w["height"], limit), budget, sc.aspect(scene), p is None or p.clean)
             self.no_viewport = got is None
             if got:
                 stamp = self.stamp.get(sid, 0)
