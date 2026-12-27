@@ -52,7 +52,11 @@ class Session:
         self.objects = sc.Directory()
         self.known = {}
         self.poses = {}
+        self.framed = {}  # subject -> the frame we last sent its place in
         self.stamp = {}
+        self.held = {}  # subject -> hub time at which a device had it where it is
+        self.clocks = {}  # device -> (how far the hub's clock is ahead of its own, when a pose last agreed with that)
+        self.riders = {}  # subject on hold that hangs on something in hand -> hub time at which that was where it is
         self.views = {}
         self.follow = {}  # camera -> (object name, point on it) while somebody tracks a spot
         self.chosen = {}  # camera -> object that auto focus is on
@@ -64,6 +68,7 @@ class Session:
         self.still = {}  # those of them on hold -> where they stay, under their parent
         self.played = {}  # subject -> its poses and values in the take that is open
         self.began = 0  # frame that take starts at
+        self.rolled = 0  # hub time at which the take started that we follow, or 0
         self.slipped = False  # Blender changed the frame or took a step back, and what devices hold is not where they have it
         self.next_look = self.last_focus = 0.0
         self.frame = None
@@ -185,8 +190,10 @@ class Session:
             self.clock = clock
             self.host.notify("timeline.set", clock)
 
-    def send_poses(self, scene, only=None):
+    def send_poses(self, scene, only=None, t=None):
         """Tell the hub about objects that Blender moved, so grabbing one starts in the right place."""
+        frame = scene.frame_current
+        t = self.host.time_of(frame) if t is None else t  # Blender shows a frame a while after the timeline got there
         for sid in self.known if only is None else only:
             o = self.objects.get(sid)
             handle = self.host.handles.get(sid)
@@ -194,10 +201,25 @@ class Session:
                 continue
             p, q = sc.get_pose(o, scene)
             now, was = (*p, *q), self.poses.get(sid)
-            if was is None or max(abs(a - b) for a, b in zip(now, was)) > 1e-5:
-                self.poses[sid] = now
+            taped = self.rolled and sid in self.host.stage["rigs"] and self.framed.get(sid) != frame  # also where it stands still
+            if was is None or taped or max(abs(a - b) for a, b in zip(now, was)) > 1e-5:
+                self.poses[sid], self.framed[sid] = now, frame
                 self.seq += 1
-                self.host.send_pose(handle, self.seq, 0, p, q)
+                self.host.send_pose(handle, self.seq, self.riders.get(sid, t), p, q)
+
+    def find_riders(self):
+        """What the take wants and what moves between two frames, because it hangs on something that a device has in hand."""
+        rigs = self.host.stage["rigs"] if self.host.stage["timeline"]["state"] == "recording" else {}
+        self.riders = {k: t for k in rigs if not self.engaged(k) and (t := self.carried(self.objects.get(k)))}
+        if self.riders:
+            bpy.context.view_layer.update()  # what a device has just moved takes them along only now
+
+    def carried(self, o, seen=()):
+        for x in (o.parent, *(getattr(c, "target", None) for c in o.constraints)) if o and o not in seen else ():
+            sid = x and self.objects.by_uid.get(x.session_uid)
+            t = self.held.get(sid) if self.engaged(sid) else self.carried(x, (*seen, o))
+            if t:
+                return t
 
     # -- reading the stage ---------------------------------------------------
 
@@ -214,6 +236,11 @@ class Session:
     def in_hand(self, sid):
         """Whether a device or the open take says where a subject is."""
         return self.engaged(sid) or sid in self.played and bool(self.played[sid]["pose"])
+
+    def taping(self):
+        """The hub time at which the running take started, or 0."""
+        t = self.host.stage["timeline"]
+        return t["at"] if t["state"] == "recording" else 0
 
     def on_patch(self, ops):
         scene = bpy.context.scene
@@ -239,8 +266,13 @@ class Session:
                 self.clock = self.clock_of(scene)
             elif path == ["timeline", "take"]:
                 self.look_up(op[1])
-            elif path[0] == "takes" and len(path) == 2 and len(op) == 2 and self.recording:
-                self.cut(path[1], op[1])
+            elif path[0] == "takes" and len(path) == 2 and len(op) == 2 and self.rolled not in (0, self.taping()):
+                self.cut(path[1], op[1])  # if ours still records, somebody only brought an old one back
+        if self.taping() not in (0, self.rolled):  # a take begins, maybe while we were still busy with the last one
+            self.rolled, self.recording, self.next_pose = self.taping(), False, 0.0
+            self.framed.clear()
+            self.touched.clear()
+            self.moved.clear()
         if any(op[0][0] != "timeline" for op in ops):
             redraw()
 
@@ -271,7 +303,11 @@ class Session:
         self.dirty(sid)
 
     def cut(self, take_id, take):
-        p = prefs()
+        p, scene, n = prefs(), bpy.context.scene, take["frames"] - 1
+        if not self.taping() and scene.frame_current < take["start"] + n:  # it ended before we got to its last frame
+            self.show(scene, int(take["start"]) + n)
+            self.send_poses(scene, t=int(self.rolled + n / take["fps"] * 1e6))
+        self.rolled = 0
         self.notice = "%s: %d frames" % (take["name"], take["frames"])
         if p is None or p.auto_key:
             self.to_key.append(take_id)
@@ -373,10 +409,11 @@ class Session:
         if now >= self.next_scan:
             self.next_scan = now + 0.35
             self.scan(scene)
+        self.find_riders()
         if now >= self.next_pose:
             self.next_pose = now + 0.1
             self.send_poses(scene)
-        followed = host.stage.get("motion")  # a motion base or a camera head wants every movement
+        followed = {*host.stage.get("motion", ()), *self.riders}  # a motion base or a camera head wants every movement
         if followed:
             self.send_poses(scene, followed)
         if now >= self.next_pairing:
@@ -402,10 +439,22 @@ class Session:
             return
         by_handle = {h: k for k, h in self.host.handles.items()}
         moved = {by_handle[p.handle]: p for p in moved if p.handle in by_handle}
+        now = self.host.hub_now()
         for sid, p in moved.items():
             self.poses[sid] = (*p.position, *p.rotation)
+            self.held[sid] = now
             if p.t:
                 self.stamp[sid] = p.t
+                # The pose that was quickest to get here says how far the clock of its device is off. It can drift,
+                # and it stands still while the device sleeps. If nothing agrees for a second, start again.
+                who, late = self.rig(sid).get("operator"), now - p.t
+                ahead, at = self.clocks.get(who, (late, now))
+                if late > ahead + 5e4 and now - at > 1e6:
+                    ahead = late
+                ahead = min(late, ahead + (now - at) / 5000)
+                if late < ahead + 5e4:
+                    self.clocks[who] = ahead, now
+                self.held[sid] = max(0, p.t + ahead)
         self.place(scene, {*moved, *(k for k in self.poses if self.in_hand(k))})  # one of these may have another as its parent
         self.dirty()  # a moving object shows up in every view
 
@@ -513,6 +562,8 @@ class Session:
         t = self.host.stage["timeline"]
         want = int(self.host.frame_now())
         have = scene.frame_current
+        if t["state"] == "recording" and not self.recording:
+            want = int(t["frame"])  # the take needs its first frame, also when we are late
         if t["state"] == "stopped" and have != self.frame:
             # Someone scrubbed in Blender. Follow them, at a rate a phone can use.
             if now >= self.next_seek:
@@ -524,9 +575,12 @@ class Session:
         if want == have:
             self.frame = have
             return
+        self.show(scene, want)
+
+    def show(self, scene, frame):
         self.applying = True
         try:
-            scene.frame_set(want)
+            scene.frame_set(frame)
         finally:
             self.applying = False
         self.frame = scene.frame_current

@@ -972,6 +972,148 @@ bpy.data.objects['Parked'].location.x = car.location.z = 77""")
     phone.request("rig.grab", {"subject": sid(b)})
 
 
+SLOW = """import builtins
+builtins.shown = shown = []
+def slow(scene, *_):
+    if S.host.stage['timeline']['state'] == %r:
+        shown.append(scene.frame_current)
+        time.sleep(%r)
+builtins.slow = slow
+bpy.app.handlers.frame_change_pre.append(slow)"""
+FAST = "bpy.app.handlers.frame_change_pre.remove(slow)\nresult = shown"
+TRAM = """tram = prop('Tram', 1)
+for f in range(1, 200):
+    tram.location.x = 11 * f / 24
+    tram.keyframe_insert('location', index=0, frame=f)
+o = bpy.data.objects.new('Guest', bpy.data.cameras.new('Guest'))
+bpy.context.scene.collection.objects.link(o)
+o.parent, o.location = tram, (0, 1, 1)"""
+
+
+def off_the_tram(take, guest):
+    """How far the camera on it is from its seat in each frame of a take."""
+    first = int(take["start"])
+    return {first + i: math.dist(p[:3], (11 * (first + i) / 24, 1, -2)) for i, p in enumerate(take["subjects"][guest]["pose"])}
+
+
+@pytest.mark.parametrize("seconds", [0, 0.07])
+def test_a_camera_on_hold_in_a_moving_car_does_not_wobble(b, phone, pictures, seconds):
+    """Blender shows a frame a while after the timeline got there, and skips some if it needs `seconds` for each."""
+    b.run(TRAM)
+    b.run(SLOW % ("recording", seconds))
+    guest = b.wait(lambda: called(phone, "Guest"))
+    phone.request("rig.grab", {"subject": guest})
+    phone.request("timeline.seek", {"frame": 5})
+    b.wait(lambda: b.run("result = bpy.context.scene.frame_current") == 5)
+    phone.request("take.record")
+    time.sleep(1.5)
+    take = phone.request("take.cut")["id"]
+    time.sleep(0.3)
+    shown = b.run(FAST)
+    off = off_the_tram(phone.request("take.get", {"take": take}), guest)
+    seen = [off[f] for f in shown if f in off]
+    print("%d of %d frames shown, off by %.3f mm there and %.0f mm in between" % (len(seen), len(off), 1000 * max(seen), 1000 * max(off.values())))
+    assert len(seen) > 8 and max(seen) < 1e-3 and max(off.values()) < 0.25
+    phone.request("take.drop", {"take": take})
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Tram', 'Guest')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+    b.wait(lambda: not called(phone, "Guest"))
+
+
+def test_a_take_starts_right_however_it_starts(b, phone, pictures):
+    """While the timeline runs, or before Blender is done with the last take. And nobody notices that an old take comes back meanwhile."""
+    b.run(TRAM + "\nbpy.context.scene.render.fps = 2")
+    guest = b.wait(lambda: called(phone, "Guest"))
+    b.wait(lambda: phone.stage["timeline"]["fps"] == 2)
+    phone.request("rig.grab", {"subject": guest})
+    phone.request("timeline.seek", {"frame": 100})
+    b.wait(lambda: b.run("result = bpy.context.scene.frame_current") == 100)
+    b.run(SLOW % ("playing", 0.7))
+    phone.request("timeline.play")
+    b.wait(lambda: phone.stage["timeline"]["state"] == "playing" and phone.frame_now() > 102.6)
+    phone.request("take.record")  # when Blender hears of this, it is time for the second frame
+    time.sleep(1.2)
+    old = phone.request("take.cut")["id"]
+    time.sleep(0.3)
+    b.run(FAST)
+    off = off_the_tram(phone.request("take.get", {"take": old}), guest)
+    assert len(off) > 2 and max(off.values()) < 1e-3, off
+
+    phone.request("take.drop", {"take": old})
+    b.run("bpy.context.scene.render.fps = 24")
+    b.wait(lambda: phone.stage["timeline"]["fps"] == 24)
+    phone.request("timeline.seek", {"frame": 5})
+    b.wait(lambda: b.run("result = bpy.context.scene.frame_current") == 5)
+    b.run(SLOW % ("recording", 0.3))
+    phone.request("take.record")
+    time.sleep(0.8)
+    takes = [phone.request("take.cut")["id"]]
+    phone.request("timeline.seek", {"frame": 5})
+    phone.request("take.record")
+    time.sleep(1.0)
+    phone.request("take.restore", {"take": old})
+    time.sleep(0.6)
+    takes.append(phone.request("take.cut")["id"])
+    time.sleep(0.6)
+    shown = b.run(FAST)
+    assert max(shown) < 90, "it went to the end of the old take"
+    off = off_the_tram(phone.request("take.get", {"take": takes[1]}), guest)
+    seen = [off[f] for f in shown[shown.index(5):]]
+    assert len(seen) > 3 and max(seen) < 1e-3, (shown, off)
+    for take in (old, *takes):
+        phone.request("take.drop", {"take": take})
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Tram', 'Guest')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+    b.wait(lambda: not called(phone, "Guest"))
+
+
+def test_a_camera_stays_in_a_car_that_another_device_moves(b, phone, pictures):
+    """Also after that device was off, and its clock starts again."""
+    b.run("""o = bpy.data.objects.new('Lodger', bpy.data.cameras.new('Lodger'))
+bpy.context.scene.collection.objects.link(o)
+o.parent, o.location = prop('Bus', 1, keys=False), (0, 1, 1)""")
+    lodger, bus = b.wait(lambda: called(phone, "Lodger")), b.wait(lambda: called(phone, "Bus"))
+    phone.request("view.open", {"subject": lodger, "height": 240, "fps": 30})
+    phone.request("rig.grab", {"subject": lodger})
+    url, token = b.run("result = S.host.request('hub.pairing')['url']"), None
+    for clock in (0, time.perf_counter() - 1):
+        driver = Device(url, "Driver", device_id="driver-0001", token=token)
+        b.links.append(driver)
+        token = driver.token
+
+        def drive():
+            t = time.perf_counter()
+            driver.pose((1.5 * math.sin(2 * t), 1.5, 0), t=int((t - clock) * 1e6))
+            time.sleep(1 / 90)
+
+        def run(seconds):
+            t0 = time.monotonic()
+            b.wait(lambda: time.monotonic() - t0 > seconds, every=drive)
+
+        driver.request("rig.grab", {"subject": bus})
+        driver.request("rig.config", {"steady": 0})
+        drive()
+        driver.request("rig.engage", {"on": True})
+        run(0.5)
+        pictures()
+        phone.request("take.record")
+        run(1.5)
+        assert len(pictures()) > 15
+        take = phone.request("take.cut")["id"]
+        time.sleep(0.2)
+        where = phone.request("take.get", {"take": take})["subjects"]
+        seat = [[p - q for p, q in zip(x[:3], y)] for x, y in zip(where[lodger]["pose"], where[bus]["pose"])]
+        off = [math.dist(at, seat[-1]) for at in seat]
+        assert len(off) > 30 and max(off[1:]) < 0.05, off  # the hub had an old place for the first frame
+        phone.request("take.drop", {"take": take})
+        b.links.remove(driver)
+        driver.close()
+        time.sleep(1.1)
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Lodger', 'Bus')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+    b.wait(lambda: not called(phone, "Lodger"))
+
+
 def test_keys_wait_while_blender_renders(b, phone, pictures):
     """To look where a parent goes, the add-on makes and removes a scene, and in the middle of a render that can crash Blender."""
     b.run(AUTO_KEY % True)
