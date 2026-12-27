@@ -565,10 +565,12 @@ def pictures(b, phone):
     b.run(AUTO_KEY % False)
     b.run(VIEWS + """import builtins
 builtins.drawn, builtins.old_render = drawn, old = [], V.render
+builtins.lenses = lenses = []
 def render(self, scene, *a):
     got = old(self, scene, *a)
     now = bpy.context.window_manager.windows[0].view_layer.depsgraph  # as it was drawn, this does not bring it up to date
     drawn.append([scene.frame_current, {o.name: list(o.evaluated_get(now).matrix_world.translation) for o in scene.objects}])
+    lenses.append([scene.frame_current, a[0].data.lens])
     return got
 V.render = render
 def prop(name, y, parent=None, keys=True, offered=True):
@@ -935,8 +937,7 @@ o.matrix_parent_inverse = car.matrix_world.inverted()""")
     assert far < 1 and turned < 0.01
 
     way = {5 + i: (x, -z, y) for i, (x, y, z, *_) in enumerate(data["subjects"][rider]["pose"])}
-    # In a review the hub sends the next place now and then a moment before Blender shows the next frame.
-    for start, stop, early in (("take.play", "take.close", 1), ("timeline.play", "timeline.pause", 0)):
+    for start, stop in (("take.play", "take.close"), ("timeline.play", "timeline.pause")):
         phone.request("timeline.seek", {"frame": 5})
         time.sleep(0.3)
         pictures()
@@ -945,7 +946,7 @@ o.matrix_parent_inverse = car.matrix_world.inverted()""")
         phone.request("timeline.pause")
         seen = [(f, at["Rider"]) for f, at in pictures() if f in way]
         phone.request(stop)
-        away = [f for f, at in seen if min(math.dist(at, way.get(f + i, way[f])) for i in range(early + 1)) > 1e-3]
+        away = [f for f, at in seen if math.dist(at, way[f]) > 1e-3]
         assert len(seen) > 8 and not away, (start, away)
 
     b.run(UNDO)
@@ -970,6 +971,80 @@ bpy.data.objects['Parked'].location.x = car.location.z = 77""")
     phone.request("take.drop", {"take": take})
     b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Car', 'Rider', 'Parked')]")
     phone.request("rig.grab", {"subject": sid(b)})
+
+
+def test_a_review_shows_the_take_frame_by_frame(b, phone, pictures):
+    """The hub is often a moment ahead of Blender. Each picture has to show the camera, its lens and the rest of the scene in the same frame."""
+    cam = sid(b)
+    b.run("prop('Sledge', 3)")
+    phone.request("rig.grab", {"subject": cam})
+    phone.request("timeline.seek", {"frame": 5})
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    phone.request("take.record")
+    t0 = time.monotonic()
+
+    def walk():
+        t = time.monotonic() - t0
+        phone.pose((math.sin(3 * t), 1.5, t))
+        phone.call("channel.set", {"subject": cam, "channel": "focal", "value": 50 + 20 * t})
+        time.sleep(1 / 60)
+
+    b.wait(lambda: time.monotonic() - t0 > 2, every=walk)
+    take = phone.request("take.cut")["id"]
+    phone.request("rig.release")
+    data = phone.request("take.get", {"take": take})
+    way, focal = data["subjects"][cam]["pose"], data["subjects"][cam]["channels"]["focal"]
+    time.sleep(0.5)
+    b.run("drawn.clear(); lenses.clear()")
+    phone.request("take.play", {"take": take})
+    time.sleep(1.5)
+    phone.request("timeline.pause")
+    time.sleep(0.2)
+    seen, lenses = pictures(), b.run("result = lenses")
+    phone.request("take.drop", {"take": take})
+    b.run("bpy.data.objects.remove(bpy.data.objects['Sledge'])")
+    i = [f - 5 for f, _ in seen]
+    assert len(set(i)) > 20
+    away = [f for f, at in seen if math.dist(at["Camera"], (way[f - 5][0], -way[f - 5][2], way[f - 5][1])) > 1e-3 or abs(at["Sledge"][0] - f / 10) > 1e-3]
+    turned = [f for f, mm in lenses if abs(mm - focal[f - 5]) > 1e-3]
+    assert (away, turned) == ([], []), "%d pictures" % len(seen)
+
+
+def test_a_review_that_ends_puts_everything_back(b, phone, pictures):
+    """The hub says that once. Blender hears it in the middle of a frame, before it knows that the review is over."""
+    cam = sid(b)
+    lens = lambda v: phone.request("channel.set", {"subject": cam, "channel": "focal", "value": v})
+    phone.request("rig.grab", {"subject": cam})
+    phone.request("timeline.seek", {"frame": 5})
+    lens(35)
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    phone.request("take.record")
+    t0 = time.monotonic()
+
+    def walk():
+        phone.pose((time.monotonic() - t0, 1.5, 0))
+        time.sleep(1 / 60)
+
+    b.wait(lambda: time.monotonic() - t0 > 0.8, every=walk)
+    lens(85)
+    b.wait(lambda: time.monotonic() - t0 > 1.6, every=walk)
+    take = phone.request("take.cut")["id"]
+    phone.request("rig.engage", {"on": False})
+    zoom = 5 + next(i for i, v in enumerate(phone.request("take.get", {"take": take})["subjects"][cam]["channels"]["focal"]) if v > 80)
+    time.sleep(0.3)
+    now = "o = %s\nresult = [*o.location, o.data.lens]" % CAM
+    before = b.run(now)
+    b.run(SLOW % ("playing", 0.5))
+    phone.request("take.play", {"take": take})
+    b.wait(lambda: phone.stage["timeline"]["state"] == "playing" and phone.frame_now() > zoom + 2)
+    phone.request("take.close")
+    time.sleep(1.2)
+    shown = b.run(FAST)
+    assert 5 < max(shown) < zoom, "Blender was too quick to test anything"
+    assert before[3] == 85 and b.run(now) == pytest.approx(before, abs=1e-4)
+    phone.request("take.drop", {"take": take})
 
 
 SLOW = """import builtins

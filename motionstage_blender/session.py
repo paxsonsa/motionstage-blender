@@ -68,6 +68,7 @@ class Session:
         self.moved = {}  # subject that a device moved during this recording -> its operator, None once that link is lost for good
         self.still = {}  # those of them on hold -> where they stay, under their parent
         self.played = {}  # subject -> its poses and values in the take that is open
+        self.heard = {}  # subject of that take -> where the hub last had it, which we did not listen to
         self.began = 0  # frame that take starts at
         self.rolled = 0  # hub time at which the take started that we follow, or 0
         self.slipped = False  # Blender changed the frame or took a step back, and what devices hold is not where they have it
@@ -165,6 +166,7 @@ class Session:
         self.takes_dir = self.folder()
         self.host.publish(self.stage_name(), self.known, self.clock, str(self.takes_dir), CAN)
         self.poses.clear()
+        self.heard.clear()
         self.send_poses(scene)
         self.frame = scene.frame_current
         self.host.notify("timeline.seek", {"frame": self.frame})
@@ -241,6 +243,10 @@ class Session:
         """Whether a device or the open take says where a subject is."""
         return self.engaged(sid) or sid in self.played and bool(self.played[sid]["pose"])
 
+    def reviewed(self, sid):
+        """Whether the take that plays says where a subject is. The hub says it too, but often a frame ahead of Blender, so nobody listens."""
+        return self.host.stage["timeline"]["state"] == "playing" and sid in self.played and not self.engaged(sid)
+
     def taping(self):
         """The hub time at which the running take started, or 0."""
         t = self.host.stage["timeline"]
@@ -282,20 +288,22 @@ class Session:
 
     def look_up(self, take_id):
         """Find out what the take that plays now moves and turns."""
-        self.played = {}
-        if take_id is None:
-            return
+        over, self.played = self.played, {}
         try:
-            take = self.host.request("take.get", {"take": take_id})
+            take = take_id and self.host.request("take.get", {"take": take_id})
         except CallFailed:
-            return  # somebody dropped it
-        if self.host.stage["timeline"]["take"] == take_id:  # or another one began while we asked
+            take = None  # somebody dropped it
+        if take and self.host.stage["timeline"]["take"] == take_id:  # or another one began while we asked
             self.played, self.began = take["subjects"], int(take["start"])
+            self.slipped = True  # Blender may show the first frame already
+        for sid in over:  # the hub says a value once, and we did not listen to it while that take played
+            for name, c in self.host.stage["subjects"].get(sid, {"channels": {}})["channels"].items():
+                self.apply_channel(bpy.context.scene, sid, name, c["value"])
 
     def apply_channel(self, scene, sid, name, value):
         o = self.objects.get(sid)
         known = self.known.get(sid, {}).get("channels", {}).get(name)
-        if o is None or known is None or known["value"] == sc.tidy(value):
+        if o is None or known is None or known["value"] == sc.tidy(value) or self.reviewed(sid) and self.played[sid]["channels"].get(name):
             return
         if name == "focus" and self.focus_mode(sid) in ("auto", "track") and not self.host.stage["timeline"]["take"]:
             return  # our own value coming back
@@ -442,10 +450,16 @@ class Session:
 
     def apply_poses(self, scene):
         moved = self.host.take_poses()
-        if not moved:
+        if not moved and not self.heard:
             return
         by_handle = {h: k for k, h in self.host.handles.items()}
-        moved = {by_handle[p.handle]: p for p in moved if p.handle in by_handle}
+        moved = {sid: p for p in moved if (sid := by_handle.get(p.handle))}
+        # The end of a review sends things back once, and that often gets here before we hear that it is over. So it waits.
+        wait = {k for k in moved if self.reviewed(k) and self.played[k]["pose"]}
+        self.heard.update(moved)
+        moved = {k: self.heard.pop(k) for k in [*self.heard] if k not in self.played or k in moved and k not in wait}
+        if not moved:
+            return
         now = self.host.hub_now()
         for sid, p in moved.items():
             self.poses[sid] = (*p.position, *p.rotation)
@@ -631,9 +645,11 @@ class Session:
             if sid in taken:
                 values.update((n, v[min(i, len(v) - 1)]) for n, v in taken[sid]["channels"].items() if v and n in s["channels"])
             o = self.objects.get(sid) if values else None
-            if o is not None and (slipped or sc.animated(o)):
+            if o is not None and (slipped or sid in taken or sc.animated(o)):
                 for name, value in values.items():
                     sc.set_channel(o, scene, name, value)
+                    if sid in taken:
+                        s["channels"][name]["value"] = sc.tidy(value)  # or the hub would hear it as a change
 
     def render_views(self, scene, now):
         wanted = self.host.stage["views"]
