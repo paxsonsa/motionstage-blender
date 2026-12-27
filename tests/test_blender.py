@@ -546,6 +546,225 @@ for f in range(1, 73):
     b.wait(lambda: b.run("result=bpy.context.scene.frame_current") == before)
 
 
+VIEWS = "import sys\nV = next(m for n, m in sys.modules.items() if n.endswith('.motionstage.views')).View\n"
+PLAY = "with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):\n    bpy.ops.screen.animation_play()"
+AUTO_KEY = "bpy.context.preferences.addons['bl_ext.user_default.motionstage'].preferences.auto_key = %s"
+
+
+@pytest.fixture
+def pictures(b, phone):
+    """Where everything is in each picture drawn for a camera, as [frame, {name: place}]. As Blender evaluated it, not as it is stored."""
+    b.run(AUTO_KEY % False)
+    b.run(VIEWS + """import builtins
+builtins.drawn, builtins.old_render = drawn, old = [], V.render
+def render(self, scene, *a):
+    got = old(self, scene, *a)
+    now = bpy.context.window_manager.windows[0].view_layer.depsgraph  # as it was drawn, this does not bring it up to date
+    drawn.append([scene.frame_current, {o.name: list(o.evaluated_get(now).matrix_world.translation) for o in scene.objects}])
+    return got
+V.render = render
+def prop(name, y, parent=None, keys=True, offered=True):
+    o = bpy.data.objects.new(name, None)
+    bpy.context.scene.collection.objects.link(o)
+    o.parent, o.motionstage_exposed, o.location.y = parent, offered, y
+    for f in range(1, 200) if keys else ():
+        o.location.x = f / 10
+        o.keyframe_insert("location", index=0, frame=f)
+    return o
+builtins.prop = prop""")
+    before = phone.stage["timeline"]["frame"]
+    phone.request("view.open", {"subject": sid(b), "height": 240, "fps": 30})
+    yield lambda: b.run("result = list(drawn); drawn.clear()")
+    phone.request("view.close", {"subject": sid(b)})
+    phone.request("timeline.seek", {"frame": before})
+    b.wait(lambda: b.run("result=bpy.context.scene.frame_current") == before)
+    b.run(VIEWS + "V.render = old_render\n" + AUTO_KEY % True)
+
+
+def called(phone, name):
+    return next((k for k, s in phone.stage["subjects"].items() if s["name"] == name), None)
+
+
+def test_a_take_leaves_everything_else_to_its_animation(b, phone, pictures):
+    """What the take does not move goes on by itself, in every picture and for a motion base that follows it."""
+    cam = sid(b)
+    b.run("""prop('Van', 0)
+lamp = bpy.data.objects.new('Lamp', bpy.data.lights.new('Lamp', 'POINT'))
+other = bpy.data.objects.new('Other camera', bpy.data.cameras.new('Other camera'))
+for o in (lamp, other):
+    bpy.context.scene.collection.objects.link(o)
+lamp.motionstage_exposed = True
+lamp.motionstage_controls.add().path = 'data.shadow_soft_size'
+for f in range(1, 200):
+    lamp.data.energy = f
+    lamp.data.keyframe_insert('energy', frame=f)
+other.keyframe_insert('location', frame=1)
+other.data.dof.focus_object = bpy.data.objects['Van']""")
+    lit = "result = [bpy.context.scene.frame_current, bpy.data.lights['Lamp'].energy]"
+    van, lamp = b.wait(lambda: called(phone, "Van") and called(phone, "Lamp") and called(phone, "Other camera") and (called(phone, "Van"), called(phone, "Lamp")))
+    phone.request("rig.grab", {"subject": cam})
+    phone.request("timeline.seek", {"frame": 1})
+    phone.request("take.record")
+    time.sleep(0.3)
+    phone.request("channel.set", {"subject": lamp, "channel": "path:data.shadow_soft_size", "value": 0.5})
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 0.8)
+    recorded = b.run(lit)
+    take = phone.request("take.cut")["id"]
+    handle = phone.request("motion.open", {"subject": van})["handle"]
+    pictures()
+    phone.request("take.play", {"take": take})
+    got = []
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 1.0, every=lambda: got.extend(p.position[0] for p in phone.take_poses() if p.handle == handle))
+    played = b.run(lit)
+    phone.request("timeline.pause")
+    seen = pictures()
+    away = [(f, at["Van"][0]) for f, at in seen if abs(at["Van"][0] - f / 10) > 1e-3]
+    assert not away, "%d of %d pictures" % (len(away), len(seen))
+    assert len(seen) > 8
+    assert recorded[0] == recorded[1] and played[0] == played[1], "only the value that somebody changed is held"
+    assert len({round(x, 1) for x in got}) > 12, "the motion base goes on too"
+    assert b.run("result = bpy.data.objects['Other camera'].data.dof.focus_object is not None")
+    phone.request("take.close")
+    phone.request("motion.close", {"subject": van})
+    phone.request("take.drop", {"take": take})
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Van', 'Lamp', 'Other camera')]")
+    b.wait(lambda: not called(phone, "Van"))
+
+
+def test_what_a_device_holds_does_not_jump_to_its_animation(b, phone, pictures):
+    """Whoever moves the timeline. Also with keys of its own, on a moving parent, and on something that hangs on what another hand holds."""
+    second = Device(b.run("result = S.host.request('hub.pairing')['url']"), "Second phone")
+    b.links.append(second)
+    b.run("""prop('A top', 2, prop('Arm', 1, prop('Z base', 0), keys=False, offered=False))
+prop('Seat', 4, prop('Mover', 6), keys=False)
+bpy.context.scene.frame_set(5)""")
+    b.wait(lambda: called(second, "Seat") and called(phone, "Seat"))
+    hands = {}
+
+    def grab(device, name):
+        device.request("rig.grab", {"subject": called(phone, name)})
+        device.request("rig.config", {"steady": 0})
+        hands[device] = (0, 1.5, 0)
+        device.pose(hands[device])
+        device.request("rig.engage", {"on": True})
+
+    def still():
+        for device, at in hands.items():
+            device.pose(at() if callable(at) else at)
+        time.sleep(1 / 60)
+
+    def run(seconds):
+        t0 = time.monotonic()
+        b.wait(lambda: time.monotonic() - t0 > seconds, every=still)
+
+    def check(what, *names, ways=("the hub plays", "recording", "Blender plays", "jumping in Blender")):
+        run(0.5)  # until it has levelled out
+        at = b.run("bpy.context.view_layer.update()\nresult = {n: list(bpy.data.objects[n].matrix_world.translation) for n in %r}" % (names,))
+        for how in ways:
+            pictures()
+            if how == "the hub plays":
+                phone.request("timeline.play")
+                run(0.7)
+                phone.request("timeline.pause")
+            elif how == "recording":
+                phone.request("take.record")
+                run(0.7)
+                phone.request("take.drop", {"take": phone.request("take.cut")["id"]})
+            elif how == "Blender plays":
+                b.run(PLAY)
+                run(0.7)
+                b.run(PLAY)
+            else:
+                for f in range(20, 60, 4):
+                    b.run("bpy.context.scene.frame_set(%d)" % f)
+                    run(0.05)
+            seen = pictures()
+            away = [(f, n, now[n]) for f, now in seen for n in names if max(abs(p - q) for p, q in zip(now[n], at[n])) > 2e-3]
+            assert not away, "%s, %s: %d of %d, %s" % (what, how, len(away), len(seen), away[:3])
+            assert len(seen) > 8
+
+    grab(phone, "Seat")
+    check("on a moving parent", "Seat")
+    grab(phone, "Z base")
+    grab(second, "A top")
+    check("one on the other", "Z base", "A top")
+    hands[phone] = lambda: (math.sin(time.monotonic() * 5), 1.5, 0)
+    check("on something that another hand moves", "A top", ways=("the hub plays", "recording"))
+    hands[phone] = (0, 1.5, 0)
+    # A take of both plays them back where the hands were, and lets go afterwards.
+    phone.request("take.record")
+    run(1.0)
+    at = b.run("result = list(bpy.data.objects['A top'].matrix_world.translation)")
+    take = phone.request("take.cut")["id"]
+    for device in (phone, second):
+        device.request("rig.release")
+    phone.request("take.play", {"take": take})
+    b.wait(lambda: b.run("result = S.host.stage['timeline']['take']"))
+    time.sleep(0.2)
+    pictures()
+    time.sleep(0.6)
+    phone.request("timeline.pause")
+    seen = pictures()
+    assert len(seen) > 8 and all(now["A top"] == pytest.approx(at, abs=2e-3) for _, now in seen)
+    b.run(PLAY)  # it is still open
+    time.sleep(0.6)
+    b.run(PLAY)
+    seen = pictures()
+    assert len(seen) > 8 and all(now["A top"] == pytest.approx(at, abs=2e-3) for _, now in seen)
+    phone.request("take.close")
+    phone.request("take.drop", {"take": take})
+    phone.request("timeline.play")
+    time.sleep(0.2)
+    pictures()
+    time.sleep(0.4)
+    phone.request("timeline.pause")
+    seen = pictures()
+    assert len(seen) > 5 and all(now["A top"][0] == pytest.approx(f / 5, abs=1e-3) for f, now in seen)
+    b.links.remove(second)
+    second.close()
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('A top', 'Arm', 'Z base', 'Seat', 'Mover')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+
+
+def test_exports_and_scripts_see_the_animation(b, phone, pictures):
+    """They step through the frames without the timer. A device that has something in hand or a take open must not freeze it for them."""
+    b.run("prop('Held', 0)\nprop('Taken', 2)")
+    taken, held = b.wait(lambda: called(phone, "Taken") and called(phone, "Held") and (called(phone, "Taken"), called(phone, "Held")))
+    phone.request("rig.grab", {"subject": taken})
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    phone.request("take.record")
+    time.sleep(0.6)
+    take = phone.request("take.cut")["id"]
+    phone.request("rig.grab", {"subject": held})
+    phone.pose((0, 1.5, 0))
+    phone.request("rig.engage", {"on": True})
+    steps = """s, seen = bpy.context.scene, []
+for f in range(1, 40):
+    s.frame_set(f)
+    now = bpy.context.evaluated_depsgraph_get()
+    seen.append([f / 10] + [bpy.data.objects[n].evaluated_get(now).matrix_world.translation.x for n in ('Held', 'Taken')])
+s.frame_set(%d)
+result = seen"""
+    where = "result = bpy.data.objects['Held'].matrix_world.translation.x"
+    t0 = time.monotonic()
+    b.wait(lambda: time.monotonic() - t0 > 0.5, every=lambda: (phone.pose((0, 1.5, 0)), time.sleep(1 / 60)))
+    at = b.run(where)
+    assert all(x == pytest.approx(want, abs=1e-3) for want, *there in b.run(steps % 30) for x in there), "while a device holds it"
+    b.wait(lambda: b.run(where) == pytest.approx(at, abs=1e-3))  # and then it is back in the hand
+    phone.request("take.play", {"take": take})
+    time.sleep(0.3)
+    phone.request("timeline.pause")
+    b.wait(lambda: b.run("result = S.host.stage['timeline']['take'] and S.host.stage['timeline']['state']") == "stopped")
+    assert all(x == pytest.approx(want, abs=1e-3) for want, *there in b.run(steps % 5) for x in there), "while a take is open"
+    phone.request("take.close")
+    phone.request("take.drop", {"take": take})
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Held', 'Taken')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+
+
 def test_the_hub_page_opens_and_shows_what_blender_keyed(b, phone):
     b.run("""import webbrowser
 webbrowser.open = lambda url: opened.append(url)

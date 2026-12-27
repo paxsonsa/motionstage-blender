@@ -212,7 +212,8 @@ def set_channel(o, scene, name, value):
         elif name == "fstop":
             d.dof.aperture_fstop = value
         elif name == "focus":
-            d.dof.focus_object = None
+            if d.dof.focus_object:  # even None to None makes Blender sort out the whole scene again
+                d.dof.focus_object = None
             d.dof.focus_distance = value * unit(scene)
     elif name == "energy" and o.type == "LIGHT":
         o.data.energy = value
@@ -232,6 +233,11 @@ def matrix_for(o, scene, position, rotation):
 
 def set_pose(o, scene, position, rotation):
     o.matrix_world = matrix_for(o, scene, position, rotation)
+
+
+def depth(o):
+    """How many parents are above an object."""
+    return depth(o.parent) + 1 if o.parent else 0
 
 
 # -- picking -----------------------------------------------------------------

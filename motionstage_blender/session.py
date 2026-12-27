@@ -59,7 +59,10 @@ class Session:
         self.restate = set()  # cameras whose distance the hub must hear again, changed or not
         self.told = {}  # camera -> focus mode we asked for because of the checkbox
         self.seen = {}  # camera -> where we last said the target is
-        self.touched = set()  # subjects whose values were changed during this recording
+        self.touched = set()  # (subject, channel) that were changed during this recording
+        self.played = {}  # subject -> its poses and values in the take that is open
+        self.began = 0  # frame that take starts at
+        self.slipped = False  # Blender changed the frame, and what devices hold is on its curves
         self.next_look = self.last_focus = 0.0
         self.frame = None
         self.clock = None
@@ -183,7 +186,7 @@ class Session:
         for sid in self.known if only is None else only:
             o = self.objects.get(sid)
             handle = self.host.handles.get(sid)
-            if o is None or handle is None or self.engaged(sid):
+            if o is None or handle is None or self.in_hand(sid):
                 continue
             p, q = sc.get_pose(o, scene)
             now, was = (*p, *q), self.poses.get(sid)
@@ -203,6 +206,10 @@ class Session:
 
     def engaged(self, sid):
         return bool(self.rig(sid).get("engaged"))
+
+    def in_hand(self, sid):
+        """Whether a device or the open take says where a subject is."""
+        return self.engaged(sid) or sid in self.played and bool(self.played[sid]["pose"])
 
     def on_patch(self, ops):
         scene = bpy.context.scene
@@ -226,10 +233,24 @@ class Session:
             elif path == ["timeline", "fps"] and abs(sc.frame_rate(scene) - op[1]) > 1e-3:
                 sc.set_frame_rate(scene, op[1])
                 self.clock = self.clock_of(scene)
+            elif path == ["timeline", "take"]:
+                self.look_up(op[1])
             elif path[0] == "takes" and len(path) == 2 and len(op) == 2 and self.recording:
                 self.cut(path[1], op[1])
         if any(op[0][0] != "timeline" for op in ops):
             redraw()
+
+    def look_up(self, take_id):
+        """Find out what the take that plays now moves and turns."""
+        self.played = {}
+        if take_id is None:
+            return
+        try:
+            take = self.host.request("take.get", {"take": take_id})
+        except CallFailed:
+            return  # somebody dropped it
+        if self.host.stage["timeline"]["take"] == take_id:  # or another one began while we asked
+            self.played, self.began = take["subjects"], int(take["start"])
 
     def apply_channel(self, scene, sid, name, value):
         o = self.objects.get(sid)
@@ -239,7 +260,7 @@ class Session:
         if name == "focus" and self.focus_mode(sid) in ("auto", "track") and not self.host.stage["timeline"]["take"]:
             return  # our own value coming back
         if self.host.stage["timeline"]["state"] == "recording":
-            self.touched.add(sid)
+            self.touched.add((sid, name))
         sc.set_channel(o, scene, name, value)
         # Without its modifier, the number is gone.
         known["value"] = sc.describe(o, scene)["channels"].get(name, known)["value"]
@@ -327,6 +348,9 @@ class Session:
             self.restart()
             return 0.05
         self.run_timeline(scene, now)
+        if self.slipped:
+            self.after_frame(scene)
+            bpy.context.view_layer.update()  # the pictures below show what Blender evaluated last
         self.apply_poses(scene)
         self.follow_focus(scene, now)
         if now >= self.next_scan:
@@ -358,16 +382,26 @@ class Session:
         if not moved:
             return
         by_handle = {h: k for k, h in self.host.handles.items()}
-        for p in moved:
-            sid = by_handle.get(p.handle)
-            o = self.objects.get(sid) if sid else None
-            if o is None:
-                continue
-            sc.set_pose(o, scene, p.position, p.rotation)
+        moved = {by_handle[p.handle]: p for p in moved if p.handle in by_handle}
+        for sid, p in moved.items():
             self.poses[sid] = (*p.position, *p.rotation)
             if p.t:
                 self.stamp[sid] = p.t
-            self.dirty()  # a moving object shows up in every view
+        self.place(scene, {*moved, *(k for k in self.poses if self.in_hand(k))})  # one of these may have another as its parent
+        self.dirty()  # a moving object shows up in every view
+
+    def place(self, scene, sids):
+        """Put objects where the hub says. Parents first, because they take their children along."""
+        found = [(sc.depth(o), o, self.poses[k]) for k in sids if (o := self.objects.get(k)) is not None]
+        placed, level = set(), 0
+        for depth, o, pose in sorted(found, key=lambda f: f[0]):
+            if placed and depth > level and o.parent not in placed:
+                bpy.context.view_layer.update()  # its parent may hang on one of those, and has to move along first
+                level = depth
+            sc.set_pose(o, scene, pose[:3], pose[3:])
+            placed.add(o)
+        if level:
+            bpy.context.view_layer.update()  # or the next picture shows it halfway
 
     def follow_focus(self, scene, now):
         """Tracking keeps the exact spot that was touched. Auto finds the person nearest the middle and eases over."""
@@ -460,20 +494,29 @@ class Session:
         finally:
             self.applying = False
         self.frame = scene.frame_current
-        # Playback just put animated objects back on their curves. Operated ones stay in hand.
-        for sid, pose in self.poses.items():
-            if self.engaged(sid) or t["take"]:
-                o = self.objects.get(sid)
-                if o is not None and o.animation_data and o.animation_data.action:
-                    sc.set_pose(o, scene, pose[:3], pose[3:])
+        self.dirty()
+
+    def after_frame(self, scene):
+        """The new frame put everything on its curves. What a device has in hand goes back, and what the open take moves goes where it is in this frame.
+
+        Everything else follows its own animation, also while a take plays.
+        """
+        self.slipped = False
+        i = max(0, scene.frame_current - self.began)
+        # The hub sends this too, but it hears later of a frame that Blender chose. Whoever took over wins.
+        taken = {k: t for k, t in self.played.items() if not self.engaged(k)}
+        self.poses.update((k, t["pose"][min(i, len(t["pose"]) - 1)]) for k, t in taken.items() if t["pose"])
+        self.place(scene, [k for k in self.poses if self.in_hand(k)])
         # The same goes for lenses and dials, or the last take would keep pulling focus during this one.
         for sid, s in self.known.items():
-            if t["take"] or sid in self.touched or self.rig(sid).get("operator"):
-                o = self.objects.get(sid)
-                if o is not None and sc.animated(o):
-                    for name, ch in s["channels"].items():
-                        sc.set_channel(o, scene, name, ch["value"])
-        self.dirty()
+            operated = self.engaged(sid) or self.applying and self.rig(sid).get("operator")
+            values = {n: c["value"] for n, c in s["channels"].items() if operated or (sid, n) in self.touched}
+            if sid in taken:
+                values.update((n, v[min(i, len(v) - 1)]) for n, v in taken[sid]["channels"].items() if v and n in s["channels"])
+            o = self.objects.get(sid) if values else None
+            if o is not None and sc.animated(o):
+                for name, value in values.items():
+                    sc.set_channel(o, scene, name, value)
 
     def render_views(self, scene, now):
         wanted = self.host.stage["views"]
@@ -578,16 +621,33 @@ def _on_change(_scene, depsgraph):
         STAGE.dirty()
 
 
+def by_hand():
+    """Whether somebody plays or drags the playhead in Blender."""
+    return any(w.screen.is_animation_playing or w.screen.is_scrubbing for w in bpy.context.window_manager.windows)
+
+
+@persistent
+def _on_frame(scene, depsgraph):
+    """Runs for every new frame. Blender evaluates what this changes before anybody draws or reads it."""
+    if not STAGE.on or depsgraph.mode != "VIEWPORT" or scene != bpy.context.scene:  # a final render has its own copy of the scene
+        return
+    if STAGE.applying or by_hand():
+        STAGE.after_frame(scene)
+    else:
+        STAGE.slipped = True  # it may be an export or a script that wants the keys, so wait until it is done
+
+
 def register():
     bpy.app.handlers.load_post.append(_on_load)
     bpy.app.handlers.save_post.append(_on_save)
     bpy.app.handlers.depsgraph_update_post.append(_on_change)
+    bpy.app.handlers.frame_change_post.append(_on_frame)
 
 
 def unregister():
     STAGE.stop()
     for handlers, f in ((bpy.app.handlers.load_post, _on_load), (bpy.app.handlers.save_post, _on_save),
-                        (bpy.app.handlers.depsgraph_update_post, _on_change)):
+                        (bpy.app.handlers.depsgraph_update_post, _on_change), (bpy.app.handlers.frame_change_post, _on_frame)):
         if f in handlers:
             handlers.remove(f)
     if bpy.app.timers.is_registered(tick):
