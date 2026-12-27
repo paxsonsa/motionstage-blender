@@ -79,7 +79,7 @@ The [hardware guide](https://github.com/paxsonsa/MotionStage/tree/main/examples/
 scripts/build.py && scripts/run_tests.sh
 ```
 
-The tests open a Blender window for about a minute. Two of them measure speed, so close other heavy programs first. To test with a different hub, set `MOTIONSTAGE_HUB` to its path.
+The tests open a Blender window for about two minutes. Two of them measure speed, so close other heavy programs first. To test with a different hub, set `MOTIONSTAGE_HUB` to its path.
 
 To make a release, set the version in `motionstage_blender/blender_manifest.toml` and the MotionStage release to include in `.github/workflows/release.yml`. Run the tests and push a tag such as `v3.1.0`. GitHub builds the add-on for macOS, Windows and Linux and adds it to a draft release.
 

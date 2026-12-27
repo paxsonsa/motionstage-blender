@@ -75,7 +75,11 @@ class Directory:
 
     def get(self, sid):
         name = self.names.get(sid)
-        return bpy.data.objects.get(name) if name else None
+        o = bpy.data.objects.get(name) if name else None
+        if name and (o is None or self.by_uid.get(o.session_uid) != sid):  # it has another name since the last scan, or is gone
+            o = next((x for x in bpy.data.objects if self.by_uid.get(x.session_uid) == sid), None)
+            self.names[sid] = o.name if o else None
+        return o
 
 
 # -- channels ----------------------------------------------------------------

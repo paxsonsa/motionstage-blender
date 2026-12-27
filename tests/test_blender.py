@@ -62,6 +62,11 @@ def test_dials_go_both_ways(b, phone):
     assert b.run("result=round(%s.data.dof.focus_distance,3)" % CAM) == pytest.approx(4.2)
     b.run("%s.data.lens = 24" % CAM)
     b.wait(lambda: phone.stage["subjects"][cam]["channels"]["focal"]["value"] == 24)
+    # Nothing records, so an undo step also counts for what a device has in hand.
+    b.run("%s\n%s.data.lens = 35\n%s" % (PUSH, CAM, PUSH))
+    b.wait(lambda: phone.stage["subjects"][cam]["channels"]["focal"]["value"] == 35)
+    step(b, "undo")
+    b.wait(lambda: phone.stage["subjects"][cam]["channels"]["focal"]["value"] == 24)
 
 
 LOOK = "[a.spaces[0].shading for a in bpy.context.window_manager.windows[0].screen.areas if a.type=='VIEW_3D'][0].type='%s'"
@@ -332,9 +337,12 @@ for x in bpy.context.view_layer.objects:
     time.sleep(0.2)  # the editor shows its tabs after a redraw
 
 
+UNDO, REDO, PUSH = ("with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):\n    bpy.ops.ed." + s for s in ("undo()", "redo()", "undo_push(message='A step')"))
+
+
 def step(b, way):
     """Undo or redo, as from the keyboard."""
-    b.run("with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):\n    bpy.ops.ed.%s()" % way)
+    b.run({"undo": UNDO, "redo": REDO}[way])
 
 
 WHEELS = "result = [[c.name, c.path] for c in bpy.context.object.motionstage_controls]"
@@ -767,6 +775,106 @@ bpy.context.scene.frame_set(5)""")
     b.links.remove(second)
     second.close()
     b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('A top', 'Arm', 'Z base', 'Seat', 'Mover')]")
+    phone.request("rig.grab", {"subject": sid(b)})
+
+
+def test_hold_keeps_what_a_device_moved_in_this_take(b, phone, pictures):
+    """The last take left keys on it. What nobody moved in this take goes on along its own animation, and so does everything while the scene only plays."""
+    b.run("""prop('Rider', 4, prop('Bus', 2), keys=False)['Dial'] = 0.0
+prop('Untouched', 6)
+o = prop('Last take', 0)
+for o['Dial'], f in ((0.0, 1), (1.0, 199)):
+    o.keyframe_insert('["Dial"]', frame=f)
+""" + PUSH)
+    b.wait(lambda: all(called(phone, n) for n in ("Rider", "Last take", "Untouched")))
+    held = called(phone, "Last take")
+    phone.request("channel.set", {"subject": held, "channel": "prop:Dial", "value": 0.7})
+
+    def walk(seconds):
+        t0 = time.monotonic()
+        b.wait(lambda: time.monotonic() - t0 > seconds, every=lambda: (phone.pose((time.monotonic() - began, 1.5, 0)), time.sleep(1 / 60)))
+
+    def hold(on):
+        phone.request("rig.engage", {"on": not on})
+        b.wait(lambda: b.run("result = S.engaged(%r)" % called(phone, name)) != on)
+
+    # The bus moves 0.1 in each frame. The hub hears of a frame a little after it began, on a busy computer up to one frame.
+    for name, parent, near in (("Last take", 0, 2e-3), ("Rider", 0.1, 0.12)):
+        began = time.monotonic()
+        phone.request("rig.grab", {"subject": called(phone, name)})
+        phone.request("rig.config", {"steady": 0})
+        phone.request("timeline.seek", {"frame": 1})
+        hold(False)
+        walk(0.3)
+        phone.request("take.record")
+        walk(0.5)
+        stood = []
+        for _ in range(2):
+            hold(True)
+            pictures()
+            walk(0.6)
+            seen = pictures()
+            places = [at[name][0] - parent * f for f, at in seen]
+            assert len(seen) > 8 and max(places) - min(places) < 1e-3, (name, seen[0], seen[-1])
+            stood += seen
+            hold(False)
+            walk(0.3)
+        if name == "Last take":
+            phone.request("channel.set", {"subject": called(phone, "Rider"), "channel": "prop:Dial", "value": 0.7})
+            time.sleep(0.2)
+            # Hold arrives while a script changes the frame.
+            stop = b.run("""result = bpy.data.objects['Last take'].location.x
+S.host.stage['rigs'][%r]['engaged'] = False
+bpy.context.scene.frame_set(int(S.host.frame_now()))
+S.next_scan = 0""" % held)
+            hold(True)
+            b.run("bpy.data.objects['Bus'].location.z += 1\n" + PUSH)
+            swap = "a, c = bpy.data.objects['Last take'], bpy.data.objects['Untouched']\na.name = 'x'\nc.name, a.name = 'Last take', 'Untouched'"
+            for what, now in (("pass", name), (UNDO, name), (REDO, name), (swap, "Untouched"), (swap, name)):
+                b.run(what + "\ndrawn.clear()")
+                walk(0.5)
+                seen = [at[now][0] for _, at in pictures()]
+                assert len(seen) > 8 and seen == pytest.approx([stop] * len(seen), abs=1e-3), what
+                assert b.run("result = [bpy.data.objects[n]['Dial'] for n in (%r, 'Rider')]" % now) == pytest.approx([0.7, 0.7]), what
+        hold(True)
+        # The hub frees it ten seconds after the link is lost. That is too long to wait for here, so pretend.
+        assert b.run("""k, stage = %r, S.host.stage
+rig, clients = stage['rigs'][k], stage['clients']
+who, there = rig['operator'], dict(clients)
+rig['operator'] = None
+del clients[who]
+S.keep_still()
+result = [k in S.still]
+clients.update(there)
+S.keep_still()
+result.append(k in S.still)
+rig['operator'] = who""" % called(phone, name)) == [True, True], "a device that lost its link did not let go, also when it is back"
+        take = phone.request("take.cut")["id"]
+        data = phone.request("take.get", {"take": take})
+        poses = data["subjects"][called(phone, name)]["pose"]
+        away = [(f, at[name][0], poses[f - 1][0]) for f, at in stood if abs(at[name][0] - poses[f - 1][0]) > near]
+        assert data["start"] == 1 and not away, "the take has what the pictures show"
+        if name == "Last take":
+            phone.request("host.bake", {"take": take})
+            keys = b.run("c = bpy.data.objects['Last take'].animation_data\nc = c.action.layers[0].strips[0].channelbag(c.action_slot).fcurves[0]\nresult = [c.evaluate(f + 1) for f in range(%d)]" % len(poses))
+            assert keys == pytest.approx([p[0] for p in poses], abs=1e-3)
+            pictures()
+            phone.request("timeline.play")
+            walk(0.8)
+            phone.request("timeline.pause")
+            seen = [(f, at[name][0]) for f, at in pictures() if f < len(keys)]
+            assert len(seen) > 8 and all(x == pytest.approx(keys[f - 1], abs=1e-3) for f, x in seen), "the take is over"
+        phone.request("take.drop", {"take": take})
+
+    phone.request("rig.grab", {"subject": called(phone, "Untouched")})
+    phone.request("take.record")
+    time.sleep(0.2)
+    pictures()
+    time.sleep(0.6)
+    seen = pictures()
+    phone.request("take.drop", {"take": phone.request("take.cut")["id"]})
+    assert len(seen) > 8 and all(at["Untouched"][0] == pytest.approx(f / 10, abs=1e-3) for f, at in seen)
+    b.run("[bpy.data.objects.remove(bpy.data.objects[n]) for n in ('Rider', 'Bus', 'Last take', 'Untouched')]")
     phone.request("rig.grab", {"subject": sid(b)})
 
 

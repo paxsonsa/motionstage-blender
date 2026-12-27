@@ -60,9 +60,11 @@ class Session:
         self.told = {}  # camera -> focus mode we asked for because of the checkbox
         self.seen = {}  # camera -> where we last said the target is
         self.touched = set()  # (subject, channel) that were changed during this recording
+        self.moved = {}  # subject that a device moved during this recording -> its operator, None once that link is lost for good
+        self.still = {}  # those of them on hold -> where they stay, under their parent
         self.played = {}  # subject -> its poses and values in the take that is open
         self.began = 0  # frame that take starts at
-        self.slipped = False  # Blender changed the frame, and what devices hold is on its curves
+        self.slipped = False  # Blender changed the frame or took a step back, and what devices hold is not where they have it
         self.next_look = self.last_focus = 0.0
         self.frame = None
         self.clock = None
@@ -347,6 +349,7 @@ class Session:
         if self.again:
             self.restart()
             return 0.05
+        self.keep_still()
         self.run_timeline(scene, now)
         if self.slipped:
             self.after_frame(scene)
@@ -390,8 +393,25 @@ class Session:
         self.place(scene, {*moved, *(k for k in self.poses if self.in_hand(k))})  # one of these may have another as its parent
         self.dirty()  # a moving object shows up in every view
 
+    def keep_still(self):
+        """What a device moved in this recording and then put on hold stays there, also when the last take left keys on it.
+
+        It ends when somebody moves it again or lets it go, and with the recording. A device that lost its link for good
+        did not let go, and it does not when it comes back.
+        """
+        stage = self.host.stage
+        self.moved = {k: self.rig(k).get("operator") for k, who in self.moved.items()
+                      if stage["timeline"]["state"] == "recording" and (self.rig(k).get("operator") or who not in stage["clients"])}
+        held = {k: o for k in self.moved if not self.engaged(k) and (o := self.objects.get(k)) is not None}
+        if self.slipped:  # Blender has just put them somewhere else
+            self.still = {k: m for k, m in self.still.items() if k in held}
+        else:
+            self.still = {k: o.matrix_basis.copy() for k, o in held.items()}
+
     def place(self, scene, sids):
         """Put objects where the hub says. Parents first, because they take their children along."""
+        if self.recording:  # not yet when it has just begun: the end of a review puts things back then
+            self.moved.update((k, who) for k in sids if (who := self.rig(k).get("operator")))
         found = [(sc.depth(o), o, self.poses[k]) for k in sids if (o := self.objects.get(k)) is not None]
         placed, level = set(), 0
         for depth, o, pose in sorted(found, key=lambda f: f[0]):
@@ -498,22 +518,31 @@ class Session:
     def after_frame(self, scene):
         """The new frame put everything on its curves. What a device has in hand goes back, and what the open take moves goes where it is in this frame.
 
-        Everything else follows its own animation, also while a take plays.
+        What a device moved in this recording and then put on hold stays there. Everything else follows its own animation, also while a take plays.
+        The same goes after a step back in Blender while a take records.
         """
-        self.slipped = False
+        slipped, self.slipped = self.slipped, False
+        if self.still:
+            bpy.context.view_layer.update()  # dragging the playhead leaves work behind that would undo the next lines
+            for k, m in self.still.items():
+                o = self.objects.get(k)
+                if o is not None and o.matrix_basis != m:
+                    o.matrix_basis = m
+            bpy.context.view_layer.update()  # something in hand may have one of these as its parent
         i = max(0, scene.frame_current - self.began)
         # The hub sends this too, but it hears later of a frame that Blender chose. Whoever took over wins.
         taken = {k: t for k, t in self.played.items() if not self.engaged(k)}
         self.poses.update((k, t["pose"][min(i, len(t["pose"]) - 1)]) for k, t in taken.items() if t["pose"])
-        self.place(scene, [k for k in self.poses if self.in_hand(k)])
+        # What was put on hold in this very run is not in `still` yet, and goes where the device had it last.
+        self.place(scene, [k for k in self.poses if self.in_hand(k) or k in self.moved and k not in self.still])
         # The same goes for lenses and dials, or the last take would keep pulling focus during this one.
         for sid, s in self.known.items():
-            operated = self.engaged(sid) or self.applying and self.rig(sid).get("operator")
+            operated = self.engaged(sid) or sid in self.moved or self.applying and self.rig(sid).get("operator")
             values = {n: c["value"] for n, c in s["channels"].items() if operated or (sid, n) in self.touched}
             if sid in taken:
                 values.update((n, v[min(i, len(v) - 1)]) for n, v in taken[sid]["channels"].items() if v and n in s["channels"])
             o = self.objects.get(sid) if values else None
-            if o is not None and sc.animated(o):
+            if o is not None and (slipped or sc.animated(o)):
                 for name, value in values.items():
                     sc.set_channel(o, scene, name, value)
 
@@ -623,6 +652,13 @@ def _on_change(_scene, depsgraph):
         STAGE.dirty()
 
 
+@persistent
+def _on_undo(*_):
+    """Undo and redo bring old places and lenses back, also of what a device moves or keeps still in this take."""
+    if STAGE.recording:
+        STAGE.slipped = True
+
+
 def by_hand():
     """Whether somebody plays or drags the playhead in Blender."""
     return any(w.screen.is_animation_playing or w.screen.is_scrubbing for w in bpy.context.window_manager.windows)
@@ -634,6 +670,8 @@ def _on_frame(scene, depsgraph):
     if not STAGE.on or depsgraph.mode != "VIEWPORT" or scene != bpy.context.scene:  # a final render has its own copy of the scene
         return
     STAGE.dirty()  # _on_change does not run for these
+    if STAGE.recording:
+        STAGE.next_pose = 0.0  # the take wants every frame of what moves by itself or with its parent
     if STAGE.applying:
         STAGE.after_frame(scene)
     elif by_hand():
@@ -651,12 +689,15 @@ def register():
     bpy.app.handlers.save_post.append(_on_save)
     bpy.app.handlers.depsgraph_update_post.append(_on_change)
     bpy.app.handlers.frame_change_post.append(_on_frame)
+    bpy.app.handlers.undo_post.append(_on_undo)
+    bpy.app.handlers.redo_post.append(_on_undo)
 
 
 def unregister():
     STAGE.stop()
     for handlers, f in ((bpy.app.handlers.load_post, _on_load), (bpy.app.handlers.save_post, _on_save),
-                        (bpy.app.handlers.depsgraph_update_post, _on_change), (bpy.app.handlers.frame_change_post, _on_frame)):
+                        (bpy.app.handlers.depsgraph_update_post, _on_change), (bpy.app.handlers.frame_change_post, _on_frame),
+                        (bpy.app.handlers.undo_post, _on_undo), (bpy.app.handlers.redo_post, _on_undo)):
         if f in handlers:
             handlers.remove(f)
     if bpy.app.timers.is_registered(tick):
